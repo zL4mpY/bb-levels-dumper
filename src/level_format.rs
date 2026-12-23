@@ -52,8 +52,12 @@ pub struct LevelMeta {
     pub thumbnail_sha256: Option<String>,
     #[serde(default = "default_diff")]
     pub difficulty: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub rating: String,
+    #[serde(default)]
+    pub verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stars: Option<u32>,
     #[serde(default)]
     pub song: u64,
     #[serde(default)]
@@ -362,6 +366,24 @@ pub fn load_known_hashes(out_dir: &Path, include_official: bool) -> HashSet<Stri
     set
 }
 
+impl LevelMeta {
+    pub fn sync_badges(&mut self) {
+        self.verified |= self.verifier_id.unwrap_or(0) > 0
+            || self.verifier.as_deref().is_some_and(|s| !s.trim().is_empty());
+        // Difficulty rewards observed in Roblox version-c1f9d027352b4852.
+        self.stars = match self.rating.trim().to_ascii_lowercase().as_str() {
+            "rate" | "rated" | "featured" | "epic" | "legendary" | "mythic" => match self.difficulty.as_str() {
+                "auto" => Some(1), "easy" => Some(2), "normal" => Some(3),
+                "hard" => Some(4), "harder" => Some(5), "insane" => Some(6),
+                "easy_demon" => Some(10), "medium_demon" => Some(15),
+                "hard_demon" => Some(20), "insane_demon" => Some(25),
+                "extreme_demon" => Some(30), _ => None,
+            },
+            _ => None,
+        };
+    }
+}
+
 pub fn sanitize_file_part(raw: &str) -> String {
     let cleaned: String = raw
         .trim()
@@ -437,7 +459,7 @@ pub fn load_local_index(dir: &Path) -> Vec<LevelMeta> {
             verifier_id: None, verifier: None, thumbnail_id: None,
             thumbnail_base64: None, thumbnail_sha256: None,
             difficulty: "na".to_owned(),
-            rating: String::new(),
+            rating: String::new(), verified: false, stars: None,
             song: 0,
             song_name: String::new(),
             song_file: String::new(),
@@ -460,6 +482,7 @@ pub fn load_local_index(dir: &Path) -> Vec<LevelMeta> {
         if meta.name.is_empty() {
             meta.name = meta.id.clone();
         }
+        meta.sync_badges();
         items.push(meta);
     }
     items.sort_by(|a, b| b.captured_at.cmp(&a.captured_at).then_with(|| a.name.cmp(&b.name)));

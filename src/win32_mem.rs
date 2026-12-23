@@ -630,6 +630,8 @@ impl LuauArena {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct ResolvedMeta {
     #[serde(default)]
+    verified: bool,
+    #[serde(default)]
     thumbnail_id: Option<u64>,
     #[serde(default)]
     verifier_id: Option<u64>,
@@ -1090,6 +1092,7 @@ fn parse_luau_arena(
                             table_addr,
                             ResolvedMeta {
                                 thumbnail_id: positive_id("thumbnail_id"),
+                                verified: fields.get("verified").is_some_and(|&(t, v)| t == MemoryLayout::LUA_TBOOLEAN && v as u32 == 1),
                                 verifier_id: positive_id("verifier"),
                                 id,
                                 name,
@@ -1332,8 +1335,8 @@ fn apply_resolved_meta_enrichment(
             changed = true;
         }
     }
-    if meta.rating.is_empty()
-        && let Some(ref r) = res.rating
+    if let Some(ref r) = res.rating
+        && !r.is_empty() && meta.rating != *r
     {
         meta.rating = r.clone();
         changed = true;
@@ -1394,6 +1397,7 @@ fn remember_identity(dir: &Path, sha: &str, m: &ResolvedMeta, k: &LuauKnowledge,
     if let Some(prev) = old {
         if prev.meta.id != meta.id { return Ok(()); }
         meta.thumbnail_id = meta.thumbnail_id.or(prev.meta.thumbnail_id);
+        meta.verified |= prev.meta.verified;
         meta.verifier_id = meta.verifier_id.or(prev.meta.verifier_id);
         if meta.song_id == 0 { meta.song_id = prev.meta.song_id; }
         if meta.creator_id == 0 { meta.creator_id = prev.meta.creator_id; }
@@ -1704,7 +1708,7 @@ fn local_audio(
                                 Ok((kind, bytes)) if kind == ext => {
                                     check["format"] = kind.clone().into();
                                     checks.push(check);
-                                    record["audio_source"] = "dumped_music".into();
+                                    record["audio_source"] = "local_file".into();
                                     return Ok((kind, bytes));
                                 }
                                 Ok((kind, _)) => {
@@ -1759,6 +1763,7 @@ pub fn scan_process_once(
     out_dir: &Path,
     fmt: OutputFormat,
     music_dir: Option<&Path>,
+    include_thumbnails: bool,
     dry_run: bool,
 ) -> Result<(Vec<LevelMeta>, Vec<CapturedMusic>), String> {
     baseline.notices.clear();
@@ -1908,9 +1913,14 @@ pub fn scan_process_once(
             remember_identity(out_dir, &level.sha, m, &knowledge, cached.as_ref())?;
         }
         let enrich_card = |meta: &mut LevelMeta, notices: &mut Vec<String>| {
-            let Some(live) = live_meta.filter(|m| m.id.as_deref() == Some(meta.id.as_str())) else { return false };
-            crate::level_card::enrich(meta, live.thumbnail_id, live.verifier_id,
-                live.verifier_id.and_then(|id| knowledge.user_cache.get(&id)), notices)
+            let Some(live) = live_meta.or(resolved).filter(|m| m.id.as_deref() == Some(meta.id.as_str())) else { return false };
+            let previous = (meta.verified, meta.stars);
+            meta.verified |= live.verified;
+            let image = if include_thumbnails { live.thumbnail_id } else { None };
+            let changed = crate::level_card::enrich(meta, image, live.verifier_id,
+                live.verifier_id.and_then(|id| knowledge.user_cache.get(&id)), notices);
+            meta.sync_badges();
+            changed || previous != (meta.verified, meta.stars)
         };
         let already_known = baseline.level_hashes.contains(&level.sha);
         if already_known {
@@ -2155,7 +2165,7 @@ pub fn scan_process_once(
             .unwrap_or_default()
             .as_secs();
         let mut meta = LevelMeta {
-            verifier_id: None, verifier: None, thumbnail_id: None,
+            verified: false, stars: None, verifier_id: None, verifier: None, thumbnail_id: None,
             thumbnail_base64: None, thumbnail_sha256: None,
             id,
             file_stem: file_stem.clone(),
@@ -2180,6 +2190,7 @@ pub fn scan_process_once(
             captured_at: ts.to_string(),
         };
         enrich_card(&mut meta, &mut baseline.notices);
+        meta.sync_badges();
 
         if fmt.writes_bundle() {
             let song_ref = loaded_song
@@ -2299,7 +2310,7 @@ mod tests {
         };
         let mut levels = vec![level("old", 15252), level("current", 5096)];
         k.meta_by_table.insert(1, ResolvedMeta {
-            verifier_id: None, thumbnail_id: None,
+            verified: false, verifier_id: None, thumbnail_id: None,
             id: Some("1478802".into()), name: Some("Spacially Aware".into()), creator_name: None,
             creator_id: 0, difficulty_str: None, difficulty_idx: None, rating: None,
             song_id: 1846698894, object_count: Some(5096), is_official: false,
@@ -2320,7 +2331,7 @@ mod tests {
             let mut knowledge = LuauKnowledge::default();
             for i in 0..count {
                 knowledge.meta_by_table.insert(i, ResolvedMeta {
-                    verifier_id: None, thumbnail_id: None,
+                    verified: false, verifier_id: None, thumbnail_id: None,
                     id: None, name: None, creator_name: None, creator_id: 0,
                     difficulty_str: None, difficulty_idx: None, rating: None,
                     song_id: 0, object_count: None, is_official: false,
@@ -2355,7 +2366,7 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"preserve");
         let k = LuauKnowledge::default();
         let m = ResolvedMeta {
-            verifier_id: None, thumbnail_id: None,
+            verified: false, verifier_id: None, thumbnail_id: None,
             id: Some("1478802".into()), name: Some("Spacially Aware".into()),
             creator_name: Some("GhaztRB".into()), creator_id: 261473971,
             difficulty_str: None, difficulty_idx: None, rating: None,

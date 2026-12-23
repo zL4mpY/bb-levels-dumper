@@ -52,6 +52,7 @@ pub fn encode_bundle(
 
     crate::level_card::validate(meta)?;
     let mut final_meta = meta.clone();
+    final_meta.sync_badges();
     if final_meta.sha256.is_empty() {
         final_meta.sha256 = sha256_hex(level_raw);
     }
@@ -211,6 +212,7 @@ pub fn decode_bundle(data: &[u8]) -> Result<LevelBundle, String> {
     let mut meta: LevelMeta = serde_json::from_slice(&data[meta_start..level_start])
         .map_err(|e| format!("parse bundle meta json: {e}"))?;
     crate::level_card::validate(&meta)?;
+    meta.sync_badges();
 
     let level_payload = &data[level_start..song_ext_start];
     let level_raw = if (hdr.flags & FLAG_LEVEL_ZSTD) != 0 {
@@ -283,6 +285,7 @@ pub fn read_bundle_meta(path: &Path) -> Result<LevelMeta, String> {
     let mut meta: LevelMeta =
         serde_json::from_slice(&meta_buf).map_err(|e| format!("parse bundle meta: {e}"))?;
     meta.has_song = (hdr.flags & FLAG_HAS_SONG) != 0;
+    meta.sync_badges();
     Ok(meta)
 }
 
@@ -300,7 +303,7 @@ mod tests {
             verifier_id: None, verifier: None, thumbnail_id: None,
             thumbnail_base64: None, thumbnail_sha256: None,
             difficulty: "extreme_demon".to_owned(),
-            rating: "featured".to_owned(),
+            rating: "featured".to_owned(), verified: false, stars: None,
             song: 85673026343029,
             song_name: String::new(),
             song_file: "85673026343029.ogg".to_owned(),
@@ -337,6 +340,8 @@ mod tests {
         assert_eq!(result.thumbnail_base64, meta.thumbnail_base64);
         assert_eq!(result.verifier, meta.verifier);
         assert_eq!(result.verifier_id, Some(42));
+        assert!(result.verified);
+        assert_eq!(result.stars, Some(30));
         meta.thumbnail_sha256 = Some("0".repeat(64));
         assert!(encode_bundle(&meta, b"example level", None).is_err());
         meta.thumbnail_sha256 = Some(sha256_hex(b"invalid"));
