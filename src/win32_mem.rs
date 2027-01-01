@@ -72,8 +72,8 @@ impl MemoryLayout {
     const UPVAL_CLOSED_VAL_OFF: usize = 16;
     const UPVAL_CLOSED_TT_OFF: usize = 28;
 
-    // Closure: +4 nupvalues (u8), +32 uprefs[] (16-byte TValues)
-    const CLOSURE_NUPVALS_OFF: usize = 4;
+    // version-dad5a61e875c45b3: +6 counts 7 and 13 captured values at +32 (Psychosis).
+    const CLOSURE_NUPVALS_OFF: usize = 6;
     const CLOSURE_UPREFS_OFF: usize = 32;
 
     // Roblox SoundAsset & SoundCache MSVC std::string (32 bytes) pairing offsets:
@@ -340,8 +340,15 @@ pub fn find_roblox_pids() -> Vec<u32> {
 
 #[derive(Default, Clone)]
 pub struct MemoryBaseline {
+    pub progress: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    pub defer_covers: bool,
+    pub cover_jobs: Vec<crate::cover_job::Request>,
+    pub private_dir: PathBuf,
+    pub nickname: String,
+    pub title_failures: HashMap<u64, std::time::Instant>,
     pub download_failures: HashMap<u64, std::time::Instant>,
     pub notices: Vec<String>,
+    pub already_saved: Option<String>,
     pub level_hashes: HashSet<String>,
     pub excluded: HashSet<String>,
     pub music_hashes: HashSet<String>,
@@ -359,26 +366,10 @@ impl MemoryBaseline {
     }
 }
 
-fn find_needle_fast(haystack: &[u8], needle: &[u8], mut on_hit: impl FnMut(usize)) {
-    let nlen = needle.len();
-    if nlen == 0 || haystack.len() < nlen {
-        return;
-    }
-    let first = needle[0];
-    let last_idx = nlen - 1;
-    let last = needle[last_idx];
-    let limit = haystack.len() - nlen;
-    let mut i = 0usize;
-    while i <= limit {
-        if haystack[i] == first && haystack[i + last_idx] == last && &haystack[i..i + nlen] == needle
-        {
-            on_hit(i);
-            i += 1;
-            continue;
-        }
-        i += 1;
-    }
-}
+// None of these fixed markers overlaps itself. Reuse memchr's vectorized
+// searchers across regions and snapshots, including regions under one page.
+static LEVEL_SEARCH: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
+    std::sync::LazyLock::new(|| memchr::memmem::Finder::new(LEVEL_NEEDLE));
 
 fn read_u32_le(b: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
@@ -534,23 +525,20 @@ fn scan_chunk_for_sound_mappings(
 }
 
 fn chunk_has_luau_tstring_anchor(chunk: &[u8]) -> bool {
-    const ANCHORS: [&[u8]; 2] = [b"physicsVersion\0", b"nextObject_\0"];
-    for anchor in ANCHORS {
-        let str_len = (anchor.len() - 1) as u32;
-        let alen = anchor.len();
-        let first = anchor[0];
-        // Luau TStrings are 8-byte aligned and data starts at +24 (also 8-byte aligned).
-        let mut i = MemoryLayout::TSTRING_HDR_SIZE;
-        while i + alen <= chunk.len() {
-            if chunk[i] == first && chunk[i + alen - 1] == 0 && &chunk[i..i + alen] == anchor {
-                let hdr = i - MemoryLayout::TSTRING_HDR_SIZE;
-                if chunk[hdr + MemoryLayout::OBJ_TT_OFF] == MemoryLayout::LUA_TSTRING as u8
-                    && read_u32_le(chunk, hdr + MemoryLayout::TSTRING_LEN_OFF) == str_len
-                {
-                    return true;
-                }
+    static ANCHORS: std::sync::LazyLock<[memchr::memmem::Finder<'static>; 2]> =
+        std::sync::LazyLock::new(|| [
+            memchr::memmem::Finder::new(b"physicsVersion\0"),
+            memchr::memmem::Finder::new(b"nextObject_\0"),
+        ]);
+    for anchor in ANCHORS.iter() {
+        for i in anchor.find_iter(chunk) {
+            if i < MemoryLayout::TSTRING_HDR_SIZE || i % 8 != 0 { continue; }
+            let hdr = i - MemoryLayout::TSTRING_HDR_SIZE;
+            if chunk[hdr + MemoryLayout::OBJ_TT_OFF] == MemoryLayout::LUA_TSTRING as u8
+                && read_u32_le(chunk, hdr + MemoryLayout::TSTRING_LEN_OFF) as usize == anchor.needle().len() - 1
+            {
+                return true;
             }
-            i += 8;
         }
     }
     false
@@ -665,11 +653,46 @@ struct LuauKnowledge {
     meta_by_table: HashMap<usize, ResolvedMeta>,
     official_by_buf: HashMap<usize, usize>, // Buffer* -> table_addr
     active_links: Vec<ActiveLevelLink>,
+    open_levels: HashSet<usize>,
+    song_by_buffer: HashMap<usize, u64>,
+    level_settings: HashMap<usize, (u64, u64, f64, bool)>,
     closure_buf_to_meta: HashMap<usize, usize>, // Buffer* -> table_addr
     live_buf_addrs: HashSet<usize>,             // Buffer* still referenced anywhere in live Luau GC heap
 }
 
 impl LuauKnowledge {
+    fn link_current_levels<'a>(&mut self, levels: impl Iterator<Item = &'a DiscoveredLevel>) {
+        if !self.active_links.is_empty() { return; }
+        for level in levels {
+            let stats = &level.stats;
+            for b in &level.buf_addrs {
+                let Some(&cfg) = self.official_by_buf.get(b).or_else(|| self.closure_buf_to_meta.get(b)) else { continue };
+                let Some(meta) = self.meta_by_table.get(&cfg) else { continue };
+                // Legacy payloads (e.g. RARE v9) carry the song only in linked metadata.
+                // Keep checking the embedded ID when present, including an explicit zero.
+                let song = match self.song_by_buffer.get(b) {
+                    Some(&id) if id == meta.song_id => id,
+                    None if meta.song_id != 0 => meta.song_id,
+                    _ => continue,
+                };
+                let mut open = self.open_levels.iter().filter_map(|addr| self.level_settings.get(addr));
+                if !open.any(|&(id, physics, offset, mini)| {
+                    id == song && physics == u64::from(stats.physics_version)
+                        && (offset - stats.song_offset).abs() < 1e-6 && mini == stats.start_mini
+                }) {
+                    continue;
+                }
+                if meta.object_count.is_some_and(|n| n != stats.object_count)
+                    || self.active_links.iter().any(|a| a.config_table_addr == cfg && a.object_count == stats.object_count)
+                { continue; }
+                self.active_links.push(ActiveLevelLink {
+                    config_table_addr: cfg, object_count: stats.object_count,
+                    physics_version: stats.physics_version, song_offset: stats.song_offset,
+                    start_mini: Some(stats.start_mini),
+                });
+            }
+        }
+    }
     fn resolve_difficulty(&self, meta: &ResolvedMeta) -> String {
         if let Some(ref s) = meta.difficulty_str
             && !s.is_empty()
@@ -809,12 +832,12 @@ fn parse_luau_arena(
     knowledge.arena_scanned = true;
     // Pass 0: Identify which candidate Buffer* pointers are still referenced in live Luau memory
     // (filters out freed/GC'd ghost level buffers sitting in unzeroed allocator free-list pages).
-    if !target_buf_addrs.is_empty() {
+    if let (Some(&low), Some(&high)) = (target_buf_addrs.iter().min(), target_buf_addrs.iter().max()) {
         for &(_, ref seg_data) in &arena.segments {
             let words = seg_data.len() / 8;
             for w in 0..words {
                 let ptr = read_u64_le(seg_data, w * 8) as usize;
-                if target_buf_addrs.contains(&ptr) {
+                if (low..=high).contains(&ptr) && target_buf_addrs.contains(&ptr) {
                     knowledge.live_buf_addrs.insert(ptr);
                 }
             }
@@ -905,6 +928,29 @@ fn parse_luau_arena(
                     }
 
                     let table_addr = seg_base + i;
+
+                    // Playback and editor have different owners in the v11 client.
+                    let table = |key: &str| fields.get(key).filter(|x| x.0 == MemoryLayout::LUA_TTABLE).map(|x| x.1 as usize);
+                    let number = |key: &str| fields.get(key).filter(|x| x.0 == MemoryLayout::LUA_TNUMBER).map(|x| x.1);
+                    if let Some(level) = table("_level")
+                        && table("_physics").is_some() && table("_renderer").is_some()
+                    {
+                        knowledge.open_levels.insert(level);
+                    }
+                    if let Some(level) = table("level")
+                        && table("_undoStack").is_some() && table("_redoStack").is_some()
+                    {
+                        knowledge.open_levels.insert(level);
+                    }
+                    if table("objects").is_some()
+                        && let Some(song) = number("songId").and_then(f64_to_u64)
+                        && let Some(physics) = number("physicsVersion").and_then(f64_to_u64)
+                        && let Some(offset) = number("songOffset").map(f64::from_bits)
+                        && let Some(&(MemoryLayout::LUA_TBOOLEAN, mini)) = fields.get("startMini")
+                        && offset.is_finite()
+                    {
+                        knowledge.level_settings.insert(table_addr, (song, physics, offset, mini as u32 != 0));
+                    }
 
                     // 2a. Active playable level state table
                     if fields.contains_key("config")
@@ -1254,15 +1300,18 @@ enum ExistingDump {
     Sidecar { meta_path: PathBuf, meta: LevelMeta },
 }
 
-fn find_existing_dump_by_sha(out_dir: &Path, sha: &str) -> Option<ExistingDump> {
+fn find_existing_dump_by_sha(out_dir: &Path, sha: &str, id: Option<&str>) -> Option<ExistingDump> {
+    let matches = |meta: &LevelMeta| meta.sha256 == sha && id.is_none_or(|id|
+        id == meta.id || is_placeholder_id(&meta.id) || is_placeholder_id(id));
     let entries = std::fs::read_dir(out_dir).ok()?;
     let mut sidecar_fallback = None;
     for entry in entries.flatten() {
         let path = entry.path();
         let ext = path.extension().and_then(|s| s.to_str());
         if ext == Some("bblvl")
+            && crate::bundle::indexed_hash(&path).as_deref() == Some(sha)
             && let Ok(mut meta) = read_bundle_meta(&path)
-            && meta.sha256 == sha
+            && matches(&meta)
         {
             meta.file_stem = path.file_stem()?.to_str()?.to_owned();
             return Some(ExistingDump::Bundle { path, meta });
@@ -1273,7 +1322,7 @@ fn find_existing_dump_by_sha(out_dir: &Path, sha: &str) -> Option<ExistingDump> 
             .is_some_and(|n| n.ends_with(".meta.json"))
             && let Ok(bytes) = std::fs::read(&path)
             && let Ok(mut meta) = serde_json::from_slice::<LevelMeta>(&bytes)
-            && meta.sha256 == sha
+            && matches(&meta)
         {
             meta.file_stem = path.file_name()?.to_str()?.strip_suffix(".meta.json")?.to_owned();
             sidecar_fallback = Some(ExistingDump::Sidecar {
@@ -1420,30 +1469,74 @@ fn remember_identity(dir: &Path, sha: &str, m: &ResolvedMeta, k: &LuauKnowledge,
 fn v9_key(level: &DiscoveredLevel, meta: &ResolvedMeta) -> Option<(String, u64, String)> {
     let id = meta.id.as_ref().filter(|id| !is_placeholder_id(id))?;
     let hash = match level.stats.data_version {
-        9 => level.sha.clone(),
+        11 => {
+            // Compare equivalent v9/v11 copies without changing the saved bytes or SHA.
+            let (pos, song) = level.stats.embedded_song?;
+            if song != meta.song_id { return None; }
+            let mut raw = level.raw.clone();
+            raw.drain(pos..pos + 8);
+            raw[..4].copy_from_slice(&9u32.to_le_bytes());
+            crate::level_format::comparison_hash(&raw)?
+        }
+        9 => crate::level_format::comparison_hash(&level.raw)?,
         7 | 8 => {
             // Compare only. Never rewrite the captured payload.
             let mut raw = level.raw.clone();
             raw.get_mut(..4)?.copy_from_slice(&9u32.to_le_bytes());
             *raw.get_mut(level.stats.mini_offset?)? = 0;
-            sha256_hex(&raw)
+            crate::level_format::comparison_hash(&raw)?
         }
         _ => return None,
     };
     Some((id.clone(), meta.song_id, hash))
 }
 
+fn buffer_evidence(level: &DiscoveredLevel, k: &LuauKnowledge) -> u8 {
+    let mut rank = 0;
+    for addr in &level.buf_addrs {
+        if k.live_buf_addrs.contains(addr) {
+            rank = rank.max(1);
+        }
+        if let [link] = k.active_links.as_slice() {
+            if k.official_by_buf.get(addr) == Some(&link.config_table_addr) {
+                return 3;
+            }
+            if k.closure_buf_to_meta.get(addr) == Some(&link.config_table_addr) {
+                rank = 2;
+            }
+        }
+    }
+    rank
+}
+
 fn active_candidates(levels: &[DiscoveredLevel], knowledge: &LuauKnowledge) -> Vec<String> {
-    // Levels are sorted newest format first. Collapse only byte-equivalent conversions.
-    let mut keys = HashSet::new();
-    let mut hashes = Vec::new();
+    // Roblox version-52ce6b53b208434f can retain two serializations of one
+    // level with different per-object group order. Prefer the newest format.
+    let mut matches = Vec::new();
     for level in levels {
         let (Some(active), "active") = knowledge.match_level(&[], &level.stats) else { continue };
         let (Some(found), _) = knowledge.match_level(&level.buf_addrs, &level.stats) else { continue };
+        if level.stats.embedded_song.is_some_and(|(_, song)| song != active.song_id) { continue; }
         if active.id != found.id || active.song_id != found.song_id || active.name != found.name {
             continue;
         }
-        if v9_key(level, active).is_some_and(|key| !keys.insert(key)) {
+        matches.push((level, active));
+    }
+    // Statistical matches also include stale buffers. Only compare references
+    // within a single identified config, never between distinct active levels.
+    if matches.len() > 1 && knowledge.active_links.len() == 1
+        && matches[0].1.id.as_deref().is_some_and(|id| !is_placeholder_id(id))
+    {
+        let best = matches.iter().map(|(l,_)| buffer_evidence(l, knowledge)).max().unwrap();
+        if best > 0 {
+            matches.retain(|(l,_)| buffer_evidence(l, knowledge) == best);
+        }
+    }
+    let mut keys = HashSet::new();
+    let mut hashes = Vec::new();
+    let compare = matches.len() > 1;
+    for (level, active) in matches {
+        if compare && v9_key(level, active).is_some_and(|key| !keys.insert(key)) {
             continue;
         }
         hashes.push(level.sha.clone());
@@ -1475,6 +1568,7 @@ impl Snapshot {
 fn read_snapshot(pid: u32, music_dir: Option<&Path>) -> Result<Snapshot, String> {
     let proc = ProcessHandle::open(pid)?;
 
+    let mut knowledge = LuauKnowledge::default();
     let mut levels_by_sha: HashMap<String, DiscoveredLevel> = HashMap::new();
     let mut sound_map: HashMap<u64, PathBuf> = HashMap::new();
     let mut verified_sound_obj_ids: HashSet<u64> = HashSet::new();
@@ -1535,7 +1629,7 @@ fn read_snapshot(pid: u32, music_dir: Option<&Path>) -> Result<Snapshot, String>
                     }
 
                     // 1b. Scan for Beat Bounce binary level buffers
-                    find_needle_fast(region, LEVEL_NEEDLE, |idx| {
+                    LEVEL_SEARCH.find_iter(region).for_each(|idx| {
                         if idx < 16 {
                             return;
                         }
@@ -1545,7 +1639,8 @@ fn read_snapshot(pid: u32, music_dir: Option<&Path>) -> Result<Snapshot, String>
                             region[hdr_off + 10],
                             region[hdr_off + 11],
                         ]);
-                        if !(1..=9).contains(&ver) || !(1..=4096).contains(&ccount) {
+
+                        if !(1..=11).contains(&ver) || !(1..=4096).contains(&ccount) {
                             return;
                         }
                         let buf_len = read_u32_le(region, hdr_off - 4) as usize;
@@ -1568,9 +1663,11 @@ fn read_snapshot(pid: u32, music_dir: Option<&Path>) -> Result<Snapshot, String>
                         let Some(stats) = parse_and_validate(raw) else {
                             return;
                         };
+                        let buf_obj_addr = chunk_base + hdr_off - MemoryLayout::BUFFER_HDR_SIZE;
+                        if let Some((_, song)) = stats.embedded_song {
+                            knowledge.song_by_buffer.insert(buf_obj_addr, song);
+                        }
                         let sha = sha256_hex(raw);
-                        let buf_obj_addr = (chunk_base + hdr_off)
-                            .saturating_sub(MemoryLayout::BUFFER_HDR_SIZE);
 
                         levels_by_sha
                             .entry(sha.clone())
@@ -1620,15 +1717,14 @@ fn read_snapshot(pid: u32, music_dir: Option<&Path>) -> Result<Snapshot, String>
         .values()
         .flat_map(|l| l.buf_addrs.iter().copied())
         .collect();
-    let mut knowledge = LuauKnowledge::default();
     for alloc_base in luau_alloc_bases {
         if let Some(sub_regions) = regions_by_alloc_base.get(&alloc_base) {
             let arena = LuauArena::read_from_process(&proc, sub_regions);
             parse_luau_arena(&arena, &target_buf_addrs, &mut knowledge);
         }
     }
-
     drop(proc);
+    knowledge.link_current_levels(levels_by_sha.values());
     Ok(Snapshot { levels: levels_by_sha, sounds: sound_map, knowledge })
 }
 
@@ -1766,13 +1862,35 @@ pub fn scan_process_once(
     include_thumbnails: bool,
     dry_run: bool,
 ) -> Result<(Vec<LevelMeta>, Vec<CapturedMusic>), String> {
+    scan_with_reader(pid, baseline, out_dir, fmt, music_dir, include_thumbnails, dry_run,
+        || read_snapshot(pid, music_dir))
+}
+
+fn scan_with_reader(
+    pid: u32,
+    baseline: &mut MemoryBaseline,
+    out_dir: &Path,
+    fmt: OutputFormat,
+    music_dir: Option<&Path>,
+    include_thumbnails: bool,
+    dry_run: bool,
+    mut read: impl FnMut() -> Result<Snapshot, String>,
+) -> Result<(Vec<LevelMeta>, Vec<CapturedMusic>), String> {
+    let started = std::time::Instant::now();
+    let mut timings = serde_json::json!({});
+    let mut passes_ms = Vec::new();
+    let progress = baseline.progress.clone();
+    progress.store(1, std::sync::atomic::Ordering::Relaxed);
     baseline.notices.clear();
+    baseline.already_saved = None;
     let mut first = true;
     let mut mappings = Vec::new();
     let ScanResult { best, attempts, selected, retry_error } = select_snapshot(|| {
         if !first { std::thread::sleep(std::time::Duration::from_millis(150)); }
         first = false;
-        let snapshot = read_snapshot(pid, music_dir)?;
+        let t = std::time::Instant::now();
+        let snapshot = read()?;
+        passes_ms.push(t.elapsed().as_millis() as u64);
         mappings.push(snapshot.sounds.keys().copied().collect::<HashSet<_>>());
         Ok(snapshot)
     })?;
@@ -1786,7 +1904,9 @@ pub fn scan_process_once(
     let mut captured = Vec::new();
     let mut captured_music = Vec::new();
 
-    baseline.refresh_files(out_dir);
+    timings["passes_ms"] = serde_json::json!(passes_ms);
+    progress.store(2, std::sync::atomic::Ordering::Relaxed);
+
     let mut diagnostics = Vec::new();
     let mut levels: Vec<_> = levels_by_sha.into_values().collect();
     levels.sort_by_key(|l| (std::cmp::Reverse(l.stats.data_version), l.sha.clone()));
@@ -1800,6 +1920,8 @@ pub fn scan_process_once(
             knowledge.song_name_cache.entry(entry.meta.song_id).or_insert_with(|| entry.song_name.clone());
         }
         let (live_meta, live_method) = knowledge.match_level(&level.buf_addrs, &level.stats);
+        let live_owned = live_meta.cloned();
+        let live_meta = live_owned.as_ref();
         let (resolved, method) = match &cached {
             Some(entry) if live_meta.is_none() || live_method == "object_count"
                 || live_meta.is_some_and(|m| (m.id.is_none() || m.id == entry.meta.id)
@@ -1822,6 +1944,10 @@ pub fn scan_process_once(
                 .any(|a| knowledge.live_buf_addrs.contains(a));
         diagnostics.push(serde_json::json!({
             "sha256": level.sha, "objects": level.stats.object_count,
+            "level_bytes": level.raw.len(),
+            "buffer_evidence": match buffer_evidence(&level, &knowledge) {
+                3 => "config_data", 2 => "config_closure", 1 => "referenced", _ => "none"
+            },
             "physics": level.stats.physics_version, "offset": level.stats.song_offset,
             "live": is_referenced_live, "match": method, "live_match": live_method,
             "identity_cached": cached.is_some(), "data_version": level.stats.data_version,
@@ -1847,7 +1973,52 @@ pub fn scan_process_once(
             record["skipped"] = "excluded".into();
             continue;
         }
+        // Keep caches and reports under the main root, even for private files.
+        let private = resolved.and_then(|m| m.id.as_deref()).is_some_and(|id| id.contains("private_"));
+        let private_dir = baseline.private_dir.clone();
+        let nickname = crate::library::author(&baseline.nickname).to_owned();
+        let target = if private { private_dir.as_path() } else { out_dir };
+        let id = resolved.and_then(|m| m.id.as_deref());
+        let lookup = std::time::Instant::now();
+        baseline.refresh_files(out_dir);
+        let existing = if baseline.level_hashes.contains(&level.sha) || private {
+            find_existing_dump_by_sha(target, &level.sha, id).or_else(||
+                if private && target != out_dir {
+                    find_existing_dump_by_sha(out_dir, &level.sha, id)
+                } else { None })
+        } else { None };
+        timings["saved_index_ms"] = (lookup.elapsed().as_millis() as u64).into();
+        let target = match &existing {
+            Some(ExistingDump::Bundle {path,..}) => path.parent().unwrap_or(target),
+            Some(ExistingDump::Sidecar {meta_path,..}) => meta_path.parent().unwrap_or(target),
+            None => target,
+        }.to_owned();
+        let music_dir = music_dir.map(|dir| if dir == out_dir { target.as_path() } else { dir });
+        let title_start = std::time::Instant::now();
+        if !dry_run && let Some(id) = resolved.map(|m|m.song_id).filter(|id| *id != 0)
+            && knowledge.resolve_song_name(id).is_empty()
+        {
+            let known = match &existing {
+                Some(ExistingDump::Bundle {meta,..} | ExistingDump::Sidecar {meta,..})
+                    if meta.song == id && !meta.song_name.is_empty() => Some(meta.song_name.clone()),
+                _ => None,
+            };
+            if let Some(title) = known {
+                knowledge.song_name_cache.insert(id, title);
+            } else if baseline.title_failures.get(&id).is_none_or(|t| t.elapsed().as_secs() >= 120) {
+                match crate::level_card::song_title(id) {
+                    Ok(title) => { knowledge.song_name_cache.insert(id, title); }
+                    Err(e) => {
+                        baseline.title_failures.insert(id, std::time::Instant::now());
+                        baseline.notices.push(tr_fmt!("Track title unavailable ({id}): {e}", "Название трека недоступно ({id}): {e}"));
+                    }
+                }
+            }
+        }
+        timings["title_ms"] = (title_start.elapsed().as_millis() as u64).into();
         let mut load_song = |id: u64| {
+            progress.store(3, std::sync::atomic::Ordering::Relaxed);
+            let audio_start = std::time::Instant::now();
             record["song"] = id.into();
             let mut history = Vec::new();
             let local = retry_audio(|number| {
@@ -1905,6 +2076,7 @@ pub fn scan_process_once(
                 Ok((ext, _)) => format!("ok: {ext}"),
                 Err(reason) => reason.clone(),
             }.into();
+            timings["audio_ms"] = (audio_start.elapsed().as_millis() as u64).into();
             result.ok()
         };
         if !dry_run && matches!(method, "active" | "direct" | "closure")
@@ -1912,25 +2084,31 @@ pub fn scan_process_once(
         {
             remember_identity(out_dir, &level.sha, m, &knowledge, cached.as_ref())?;
         }
-        let enrich_card = |meta: &mut LevelMeta, notices: &mut Vec<String>| {
+        let defer_cover = baseline.defer_covers && include_thumbnails && fmt == OutputFormat::Bundle;
+        let out_dir = target.as_path();
+        let mut card_ms = 0u64;
+        let mut enrich_card = |meta: &mut LevelMeta, notices: &mut Vec<String>| {
             let Some(live) = live_meta.or(resolved).filter(|m| m.id.as_deref() == Some(meta.id.as_str())) else { return false };
             let previous = (meta.verified, meta.stars);
+            let renamed = private && (is_placeholder_creator(&meta.creator) || meta.creator == "user") && meta.creator != nickname;
+            if renamed { meta.creator.clone_from(&nickname); }
             meta.verified |= live.verified;
             let image = if include_thumbnails { live.thumbnail_id } else { None };
+            let card_start = std::time::Instant::now();
             let changed = crate::level_card::enrich(meta, image, live.verifier_id,
-                live.verifier_id.and_then(|id| knowledge.user_cache.get(&id)), notices);
+                live.verifier_id.and_then(|id| knowledge.user_cache.get(&id)), defer_cover, notices);
             meta.sync_badges();
-            changed || previous != (meta.verified, meta.stars)
+            card_ms = card_start.elapsed().as_millis() as u64;
+            renamed || changed || previous != (meta.verified, meta.stars)
         };
-        let already_known = baseline.level_hashes.contains(&level.sha);
-        if already_known {
-            if dry_run {
-                continue;
-            }
-            let Some(existing) = find_existing_dump_by_sha(out_dir, &level.sha) else {
-                continue;
+        if let Some(existing) = existing {
+            if dry_run { continue; }
+            let saved = match &existing {
+                ExistingDump::Bundle {meta,..} | ExistingDump::Sidecar {meta,..} => meta,
             };
-
+            baseline.already_saved = Some(format!("{} ({})", saved.name, saved.id));
+            let saved = &saved.name;
+            baseline.notices.push(tr_fmt!("Already saved: {saved}", "Уровень уже сохранён: {saved}"));
             match existing {
                 ExistingDump::Bundle {
                     path: old_path,
@@ -1988,24 +2166,27 @@ pub fn scan_process_once(
                         let song_ref = final_song
                             .as_ref()
                             .map(|(ext, bytes)| (ext.as_str(), bytes.as_slice()));
-                        if let Ok(encoded) = encode_bundle(&meta, &level.raw, song_ref) {
-                            let new_path = out_dir.join(format!("{new_stem}.bblvl"));
-                            if std::fs::write(&new_path, encoded).is_ok() {
-                                if old_path != new_path && old_path.is_file() {
-                                    let _ = std::fs::remove_file(&old_path);
+                        let encoded = encode_bundle(&meta, &level.raw, song_ref)?;
+                        let new_path = out_dir.join(format!("{new_stem}.bblvl"));
+                        std::fs::write(&new_path, encoded).map_err(|e|format!("{}: {e}",new_path.display()))?;
+                        if old_path != new_path && old_path.is_file() {
+                            let _ = std::fs::remove_file(&old_path);
+                        }
+                        if new_stem != old_stem {
+                            for ext in ["b64", "bin", "meta.json"] {
+                                let from = out_dir.join(format!("{old_stem}.{ext}"));
+                                let to = out_dir.join(format!("{new_stem}.{ext}"));
+                                if from.is_file() && !to.exists() {
+                                    let _ = std::fs::rename(from, to);
                                 }
-                                if new_stem != old_stem {
-                                    for ext in ["b64", "bin", "meta.json"] {
-                                        let from = out_dir.join(format!("{old_stem}.{ext}"));
-                                        let to = out_dir.join(format!("{new_stem}.{ext}"));
-                                        if from.is_file() && !to.exists() {
-                                            let _ = std::fs::rename(from, to);
-                                        }
-                                    }
-                                }
-                                captured.push(meta);
                             }
                         }
+                        if defer_cover && let Some(job)=crate::cover_job::Request::new(&meta,out_dir) {
+                            baseline.cover_jobs.push(job);
+                        }
+                        captured.push(meta);
+                    } else if defer_cover && let Some(job)=crate::cover_job::Request::new(&meta,out_dir) {
+                        baseline.cover_jobs.push(job);
                     }
                 }
                 ExistingDump::Sidecar {
@@ -2081,18 +2262,17 @@ pub fn scan_process_once(
                                     meta.song_file = format!("{}.{}", meta.song, ext);
                                 }
                             }
-                            if let Ok(encoded) = encode_bundle(&meta, &level.raw, song_ref) {
-                                let _ = std::fs::write(
-                                    out_dir.join(format!("{}.bblvl", meta.file_stem)),
-                                    encoded,
-                                );
-                            }
+                            let encoded = encode_bundle(&meta, &level.raw, song_ref)?;
+                            std::fs::write(out_dir.join(format!("{}.bblvl", meta.file_stem)), encoded)
+                                .map_err(|e| e.to_string())?;
                         }
-                        if changed && let Ok(meta_json) = serde_json::to_vec_pretty(&meta) {
-                            let _ = std::fs::write(
-                                out_dir.join(format!("{}.meta.json", meta.file_stem)),
-                                meta_json,
-                            );
+                        if changed {
+                            let json = serde_json::to_vec_pretty(&meta).map_err(|e|e.to_string())?;
+                            std::fs::write(out_dir.join(format!("{}.meta.json", meta.file_stem)), json)
+                                .map_err(|e| e.to_string())?;
+                        }
+                        if defer_cover && let Some(request) = crate::cover_job::Request::new(&meta, out_dir) {
+                            baseline.cover_jobs.push(request);
                         }
                         captured.push(meta);
                     }
@@ -2116,9 +2296,9 @@ pub fn scan_process_once(
             .and_then(|r| r.name.clone())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("Level {short_id}"));
-        let creator = resolved
-            .map(|r| knowledge.resolve_creator(r))
-            .unwrap_or_else(|| "Roblox".to_owned());
+        let creator = if private { nickname.clone() } else {
+            resolved.map(|r| knowledge.resolve_creator(r)).unwrap_or_else(|| "Roblox".to_owned())
+        };
         let creator_id = resolved.map(|r| r.creator_id).unwrap_or(0);
         let difficulty = resolved
             .map(|r| knowledge.resolve_difficulty(r))
@@ -2126,36 +2306,6 @@ pub fn scan_process_once(
         let rating = resolved.and_then(|r| r.rating.clone()).unwrap_or_default();
         let song = resolved.map(|r| r.song_id).unwrap_or(0);
         let song_name = knowledge.resolve_song_name(song);
-
-        // ONLY load the exact song belonging to THIS level (`song == meta.song`)!
-        let loaded_song = if music_dir.is_some() {
-            load_song(song)
-        } else {
-            None
-        };
-
-        let mut song_file = String::new();
-        let mut song_ext = String::new();
-        let mut song_sha256 = String::new();
-        let mut has_song = false;
-
-        if let Some((ref ext, ref song_bytes)) = loaded_song {
-            song_ext = ext.clone();
-            song_sha256 = sha256_hex(song_bytes);
-            song_file = format!("{song}.{ext}");
-            has_song = fmt.writes_bundle();
-
-            if let Some(mdir) = music_dir
-                && fmt.writes_standalone_music()
-                && let Some((fname, cap_opt)) =
-                    save_standalone_song(song, ext, song_bytes, mdir, baseline, false)
-            {
-                song_file = fname;
-                if let Some(cm) = cap_opt {
-                    captured_music.push(cm);
-                }
-            }
-        }
 
         let file_stem = available_stem(out_dir, &id, &name, &level.sha, None)?;
         std::fs::create_dir_all(out_dir).map_err(|e| format!("create output dir: {e}"))?;
@@ -2176,20 +2326,42 @@ pub fn scan_process_once(
             rating,
             song,
             song_name,
-            song_file,
-            song_ext,
-            song_sha256,
-            has_song,
+            song_file:String::new(),
+            song_ext:String::new(),
+            song_sha256:String::new(),
+            has_song:false,
             song_offset: level.stats.song_offset,
             objects: level.stats.object_count,
             data_version: level.stats.data_version,
             physics_version: level.stats.physics_version,
-            sha256: level.sha,
+            sha256: level.sha.clone(),
             size_bytes: level.raw.len(),
             source: "roblox_memory".to_owned(),
             captured_at: ts.to_string(),
         };
-        enrich_card(&mut meta, &mut baseline.notices);
+        // Only independent card metadata runs concurrently. Audio retries still
+        // validate the active level and Song ID against a fresh snapshot.
+        let loaded_song = std::thread::scope(|scope| {
+            let notices = &mut baseline.notices;
+            let card = scope.spawn(|| enrich_card(&mut meta, notices));
+            let audio = music_dir.and_then(|_| load_song(song));
+            card.join().expect("card worker");
+            audio
+        });
+        if let Some((ext, bytes)) = &loaded_song {
+            meta.song_file = format!("{song}.{ext}");
+            meta.song_ext.clone_from(ext);
+            meta.has_song = fmt.writes_bundle();
+            meta.song_sha256 = sha256_hex(bytes);
+            if let Some(dir) = music_dir && fmt.writes_standalone_music()
+                && let Some((file, track)) = save_standalone_song(song,ext,bytes,dir,baseline,false) {
+                meta.song_file = file;
+                captured_music.extend(track);
+            }
+        }
+        timings["card_ms"] = card_ms.into();
+        progress.store(4, std::sync::atomic::Ordering::Relaxed);
+        let write_start = std::time::Instant::now();
         meta.sync_badges();
 
         if fmt.writes_bundle() {
@@ -2209,13 +2381,16 @@ pub fn scan_process_once(
             std::fs::write(out_dir.join(format!("{file_stem}.bin")), &level.raw)
                 .map_err(|e| format!("write bin: {e}"))?;
         }
-        if fmt.writes_sidecar_meta()
-            && let Ok(meta_json) = serde_json::to_vec_pretty(&meta)
-        {
+        if fmt.writes_sidecar_meta() {
+            let meta_json = serde_json::to_vec_pretty(&meta).map_err(|e|e.to_string())?;
             std::fs::write(out_dir.join(format!("{file_stem}.meta.json")), meta_json)
                 .map_err(|e| format!("write meta.json: {e}"))?;
         }
 
+        if defer_cover && let Some(request) = crate::cover_job::Request::new(&meta, out_dir) {
+            baseline.cover_jobs.push(request);
+        }
+        timings["write_ms"] = (write_start.elapsed().as_millis() as u64).into();
         baseline.level_hashes.insert(meta.sha256.clone());
         captured.push(meta);
     }
@@ -2248,7 +2423,9 @@ pub fn scan_process_once(
         };
         baseline.notices.push(format!("{} / song {}: {detail}", &row["sha256"].as_str().unwrap()[..8], row["song"]));
     }
+    timings["total_ms"] = (started.elapsed().as_millis() as u64).into();
     let report = serde_json::json!({
+        "timings": timings,
         "pid": pid, "time": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
         "music_enabled": music_dir.is_some(), "dry_run": dry_run,
         "active_only": true, "active_hashes": active,
@@ -2280,6 +2457,119 @@ mod tests {
     use super::*;
 
     #[test]
+    fn private_save_and_repeat() {
+        let home = std::env::temp_dir().join(format!(
+            "bb-private-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut settings = crate::library::Settings::default();
+        assert_eq!(settings.private(&home), home.join("private"));
+        assert_eq!(crate::library::author("  "), "user");
+        settings.root = home.join("public").display().to_string();
+        settings.private = home.join("custom").display().to_string();
+        settings.nickname = "TestAuthor".into();
+        settings.music = false;
+        settings.thumbnails = false;
+        settings.auto = true;
+        settings.save(&home).unwrap();
+        let settings = crate::library::Settings::load(&home);
+        assert!(settings.auto && !settings.music && !settings.thumbnails);
+        let root = settings.root(&home);
+        let private = settings.private(&home);
+        let mut baseline = MemoryBaseline {
+            private_dir: private.clone(),
+            nickname: settings.nickname.clone(),
+            ..Default::default()
+        };
+        let snapshot = || {
+            let mut k = LuauKnowledge::default();
+            k.meta_by_table.insert(
+                1,
+                ResolvedMeta {
+                    verified: false,
+                    verifier_id: None,
+                    thumbnail_id: None,
+                    id: Some("private_42".into()),
+                    name: Some("Example".into()),
+                    creator_name: None,
+                    creator_id: 0,
+                    difficulty_str: None,
+                    difficulty_idx: None,
+                    rating: None,
+                    song_id: 42,
+                    object_count: Some(12),
+                    is_official: false,
+                },
+            );
+            k.song_name_cache.insert(42, "Название трека".into());
+            k.active_links.push(ActiveLevelLink {
+                config_table_addr: 1,
+                object_count: 12,
+                physics_version: 4,
+                song_offset: 0.0,
+                start_mini: Some(false),
+            });
+            let raw = b"test payload".to_vec();
+            let sha = sha256_hex(&raw);
+            let level = DiscoveredLevel {
+                sha: sha.clone(),
+                raw,
+                buf_addrs: Vec::new(),
+                stats: LevelStats {
+                    data_version: 9,
+                    physics_version: 4,
+                    object_count: 12,
+                    song_offset: 0.0,
+                    start_mode: 0,
+                    start_speed: 1,
+                    start_mini: false,
+                    embedded_song: None, mini_offset: None,
+                },
+            };
+            Ok(Snapshot {
+                levels: HashMap::from([(sha, level)]),
+                sounds: HashMap::new(),
+                knowledge: k,
+            })
+        };
+        let scan = |baseline: &mut MemoryBaseline| {
+            scan_with_reader(
+                1,
+                baseline,
+                &root,
+                OutputFormat::Bundle,
+                None,
+                false,
+                false,
+                snapshot,
+            )
+            .unwrap()
+            .0
+        };
+        assert_eq!(scan(&mut baseline).len(), 1);
+        let items = crate::library::index(&root, &private, &settings.nickname);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].dir, private);
+        assert_eq!(items[0].creator, "TestAuthor");
+        assert_eq!(items[0].song_name, "Название трека");
+        assert!(items[0].matches("трека example private_42 testauthor"));
+        assert!(!items[0].matches("absent"));
+        assert!(scan(&mut baseline).is_empty());
+        assert!(baseline.notices.iter().any(|s| s.contains("Already saved")));
+        assert!(baseline.already_saved.as_deref().unwrap().ends_with(" (private_42)"));
+        let file = items[0].files().pop().unwrap();
+        std::fs::copy(&file, root.join(file.file_name().unwrap())).unwrap();
+        let both = crate::library::index(&root, &private, "");
+        assert_eq!(both.len(), 2);
+        assert_ne!(both[0].key, both[1].key);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn audio_stops_on_hit_or_level_change_and_waits_only_between_attempts() {
         for hit in [1, 3, 5, 6] {
             let (mut calls, mut pauses) = (0, 0);
@@ -2306,7 +2596,7 @@ mod tests {
         let level = |name: &str, count| DiscoveredLevel {
             sha: sha256_hex(name.as_bytes()), raw: Vec::new(), buf_addrs: Vec::new(),
             stats: LevelStats { data_version: 9, physics_version: 4, object_count: count,
-                song_offset: 0.0, start_mode: 0, start_speed: 1, start_mini: false, mini_offset: None },
+                song_offset: 0.0, start_mode: 0, start_speed: 1, start_mini: false, embedded_song: None, mini_offset: None },
         };
         let mut levels = vec![level("old", 15252), level("current", 5096)];
         k.meta_by_table.insert(1, ResolvedMeta {
@@ -2321,6 +2611,39 @@ mod tests {
         assert_eq!(active_candidates(&levels, &k), [levels[1].sha.clone()]);
         levels.push(level("copy", 5096));
         assert_eq!(active_candidates(&levels, &k).len(), 2);
+        k.arena_scanned = true;
+        levels[1].buf_addrs.push(101);
+        levels[2].buf_addrs.push(102);
+        k.live_buf_addrs.insert(102);
+        assert_eq!(active_candidates(&levels, &k), [levels[2].sha.clone()]);
+        k.live_buf_addrs.insert(101);
+        assert_eq!(active_candidates(&levels, &k).len(), 2);
+        k.closure_buf_to_meta.insert(101, 1);
+        assert_eq!(active_candidates(&levels, &k), [levels[1].sha.clone()]);
+        k.active_links.clear();
+        k.song_by_buffer.insert(101, 1846698894);
+        k.level_settings.insert(7, (1846698894, 4, 0.0, false));
+        k.link_current_levels(levels.iter());
+        assert!(k.active_links.is_empty());
+        k.open_levels.insert(7);
+        k.song_by_buffer.insert(101, 99);
+        k.link_current_levels(levels.iter());
+        assert!(k.active_links.is_empty());
+        k.song_by_buffer.insert(101, 1846698894);
+        k.link_current_levels(levels.iter());
+        assert_eq!(active_candidates(&levels, &k), [levels[1].sha.clone()]);
+        // A public v9 level has no embedded song. Require its linked metadata
+        // and matching playback settings, even when the object count is unique.
+        k.active_links.clear();
+        k.song_by_buffer.remove(&101);
+        k.level_settings.insert(7, (99, 4, 0.0, false));
+        k.link_current_levels(levels.iter());
+        assert!(k.active_links.is_empty());
+        k.level_settings.insert(7, (1846698894, 4, 0.0, false));
+        k.link_current_levels(levels.iter());
+        assert_eq!(active_candidates(&levels, &k), [levels[1].sha.clone()]);
+        k.official_by_buf.insert(102, 1);
+        assert_eq!(active_candidates(&levels, &k), [levels[2].sha.clone()]);
     }
 
     #[test]
@@ -2340,7 +2663,7 @@ mod tests {
             let level = DiscoveredLevel {
                 sha: sha256_hex(b"test"), raw: Vec::new(), buf_addrs: Vec::new(),
                 stats: LevelStats { data_version: 7, physics_version: 1, object_count: 5096,
-                    song_offset: 0.0, start_mode: 0, start_speed: 1, start_mini: false, mini_offset: None },
+                    song_offset: 0.0, start_mode: 0, start_speed: 1, start_mini: false, embedded_song: None, mini_offset: None },
             };
             Ok(Snapshot { levels: HashMap::from([(level.sha.clone(), level)]),
                 sounds: HashMap::new(), knowledge })

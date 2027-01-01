@@ -1,4 +1,4 @@
-//! Pure-Rust Beat Bounce binary level validator (versions 0..9) and SHA-256 helper.
+//! Pure-Rust Beat Bounce binary level validator (versions 0..9 and 11) and SHA-256 helper.
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -126,9 +126,29 @@ pub struct LevelStats {
     pub start_speed: u8,
     pub start_mini: bool,
     pub mini_offset: Option<usize>,
+    pub embedded_song: Option<(usize, u64)>,
 }
 
 pub fn parse_and_validate(data: &[u8]) -> Option<LevelStats> {
+    parse_with_groups(data, |_| {})
+}
+
+/// Group membership is unordered. Keep the header, object order, repeated IDs
+/// and all other fields intact. Only the comparison copy is ever sorted.
+pub fn comparison_hash(data: &[u8]) -> Option<String> {
+    let mut copy = data.to_vec();
+    parse_with_groups(data, |range| {
+        let ids = copy[range].as_chunks_mut::<2>().0;
+        ids.sort_unstable_by_key(|id| u16::from_le_bytes(*id));
+    })?;
+    Some(sha256_hex(&copy))
+}
+
+fn parse_with_groups(data: &[u8], mut groups: impl FnMut(std::ops::Range<usize>)) -> Option<LevelStats> {
+    visit_objects(data, &mut groups, |_| {})
+}
+
+pub fn visit_objects(data: &[u8], mut groups: impl FnMut(std::ops::Range<usize>), mut visit: impl FnMut(&[u8])) -> Option<LevelStats> {
     let n = data.len();
     let mut off = 0usize;
 
@@ -156,7 +176,7 @@ pub fn parse_and_validate(data: &[u8]) -> Option<LevelStats> {
     };
 
     let version = read_u32(&mut off)?;
-    if version > 9 {
+    if version > 9 && version != 11 {
         return None;
     }
     if version >= 3 {
@@ -230,8 +250,21 @@ pub fn parse_and_validate(data: &[u8]) -> Option<LevelStats> {
         1
     };
 
+    // Beat Bounce on version-dad5a61e875c45b3, Psychosis: f64 Song ID after physics.
+    let embedded_song = if version == 11 {
+        let start = off;
+        let id = f64::from_le_bytes(data.get(off..off + 8)?.try_into().ok()?);
+        if !(0.0..=9007199254740991.0).contains(&id) || id.fract() != 0.0 {
+            return None;
+        }
+        off += 8;
+        Some((start, id as u64))
+    } else {
+        None
+    };
     let mut object_count = 0usize;
     while off < n {
+        let start = off;
         let obj_id = usize::from(read_u16(&mut off)?);
         if obj_id >= COLORED_PARTS_COUNTS.len() {
             return None;
@@ -286,13 +319,18 @@ pub fn parse_and_validate(data: &[u8]) -> Option<LevelStats> {
                 }
                 if flags & 16 != 0 {
                     let gc = usize::from(read_u8(&mut off)?);
+                    let start = off;
                     skip(&mut off, gc * 2)?;
+                    if gc > 1 {
+                        groups(start..off);
+                    }
                 }
                 if flags & 64 != 0 {
                     skip(&mut off, 4)?;
                 }
             }
         }
+        visit(&data[start..off]);
         object_count += 1;
     }
 
@@ -305,6 +343,7 @@ pub fn parse_and_validate(data: &[u8]) -> Option<LevelStats> {
         start_speed,
         start_mini,
         mini_offset,
+        embedded_song,
     })
 }
 
@@ -337,10 +376,10 @@ pub fn load_known_hashes(out_dir: &Path, include_official: bool) -> HashSet<Stri
             let path = entry.path();
             match path.extension().and_then(|s| s.to_str()) {
                 Some("bblvl") => {
-                    if let Ok(meta) = crate::bundle::read_bundle_meta(&path)
-                        && !meta.sha256.is_empty()
+                    if let Some(sha) = crate::bundle::indexed_hash(&path)
+                        && !sha.is_empty()
                     {
-                        set.insert(meta.sha256);
+                        set.insert(sha);
                     } else if let Ok(bytes) = std::fs::read(&path)
                         && let Ok(bundle) = crate::bundle::decode_bundle(&bytes)
                     {
@@ -576,8 +615,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn validates_minimal_v9_level() {
+    fn minimal_v9() -> (Vec<u8>, usize) {
         let mut buf = Vec::new();
         buf.extend_from_slice(&9u32.to_le_bytes()); // version
         buf.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // bg + ground
@@ -600,6 +638,49 @@ mod tests {
         buf.extend_from_slice(&0u16.to_le_bytes());
         buf.extend_from_slice(&0u16.to_le_bytes());
         buf.push(0); // flags
+        (buf, mini_index)
+    }
+
+    #[test]
+    fn comparison_only_ignores_group_order_within_one_object() {
+        let (mut a, mini) = minimal_v9();
+        a.splice(mini + 1..mini + 3, [3, 0, 1, b'a', 1, b'b', 1, b'c']);
+        a.pop();
+        a.extend_from_slice(&[16, 2, 2, 0, 1, 0]);
+        let mut b = a.clone();
+        let start = b.len() - 4;
+        b[start..].copy_from_slice(&[1, 0, 2, 0]);
+        let key = comparison_hash(&a).unwrap();
+        assert_eq!(comparison_hash(&b).unwrap(), key);
+        assert_eq!(&a[start..], &[2, 0, 1, 0]);
+        b[start] = 0;
+        assert_ne!(comparison_hash(&b).unwrap(), key);
+        b[start] = 1;
+        b[start - 14] = 1; // x coordinate
+        assert_ne!(comparison_hash(&b).unwrap(), key);
+        b.pop();
+        assert!(comparison_hash(&b).is_none());
+    }
+
+    #[test]
+    fn reads_v11_song_before_objects() {
+        let (mut data, _) = minimal_v9();
+        let pos = data.len() - 15;
+        data[..4].copy_from_slice(&11u32.to_le_bytes());
+        data.splice(pos..pos, 119439341655198f64.to_le_bytes());
+        let stats = parse_and_validate(&data).unwrap();
+        assert_eq!(stats.embedded_song, Some((pos, 119439341655198)));
+        assert_eq!(stats.object_count, 1);
+        assert!(parse_and_validate(&data[..pos + 7]).is_none());
+        for invalid in [f64::NAN, -1.0, 0.5, f64::INFINITY] {
+            data[pos..pos + 8].copy_from_slice(&invalid.to_le_bytes());
+            assert!(parse_and_validate(&data).is_none());
+        }
+    }
+
+    #[test]
+    fn validates_minimal_v9_level() {
+        let (mut buf, mini_index) = minimal_v9();
 
         let stats = parse_and_validate(&buf).unwrap();
         assert_eq!(stats.data_version, 9);

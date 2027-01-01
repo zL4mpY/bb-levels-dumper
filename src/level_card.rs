@@ -49,6 +49,21 @@ fn json(url: &str) -> Result<serde_json::Value, String> {
     serde_json::from_slice(&get(url, 65536)?).map_err(|e| e.to_string())
 }
 
+pub fn song_title(id: u64) -> Result<String, String> {
+    let details = json(&format!(
+        "https://economy.roblox.com/v2/assets/{id}/details"
+    ))?;
+    if details["AssetId"].as_u64() != Some(id) || details["AssetTypeId"].as_u64() != Some(3) {
+        return Err("Audio ID mismatch".into());
+    }
+    details["Name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 1024 && !s.eq_ignore_ascii_case("no song"))
+        .map(str::to_owned)
+        .ok_or_else(|| "Missing audio title".into())
+}
+
 fn username(id: u64) -> Result<String, String> {
     let value = json(&format!("https://users.roblox.com/v1/users/{id}"))?;
     if value["id"].as_u64() != Some(id) {
@@ -121,6 +136,7 @@ pub fn enrich(
     image: Option<u64>,
     user: Option<u64>,
     cached_name: Option<&String>,
+    defer_search: bool,
     notices: &mut Vec<String>,
 ) -> bool {
     let mut changed = false;
@@ -160,7 +176,7 @@ pub fn enrich(
             };
             match reference {
                 Ok(bytes) => {
-                    high = crate::storage_cover::upgrade(id, &bytes);
+                    if !defer_search { high = crate::storage_cover::upgrade(id, &bytes); }
                     if current.is_none() {
                         fallback = Some(bytes);
                     }

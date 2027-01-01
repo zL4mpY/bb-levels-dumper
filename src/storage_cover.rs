@@ -1,4 +1,172 @@
 use crate::level_format::sha256_hex;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+static INDEX: OnceLock<PathBuf> = OnceLock::new();
+static INDEX_LOCK: Mutex<()> = Mutex::new(());
+
+pub fn configure(home: &Path) {
+    INDEX.get_or_init(|| home.join(".metadata/cover-index-v1"));
+}
+
+// File names are obtained from the directory, never from the index. A hit is
+// only a shortlist: candidate() still checks both samples from the real file.
+#[derive(serde::Serialize, serde::Deserialize, PartialEq)]
+struct Stamp {
+    len: u64,
+    modified: std::time::SystemTime,
+    width: u32,
+    height: u32,
+    preview: Option<String>,
+}
+
+fn inspect(path: &Path, len: u64, modified: std::time::SystemTime) -> Option<Stamp> {
+    let mut stamp = Stamp {
+        len,
+        modified,
+        width: 0,
+        height: 0,
+        preview: None,
+    };
+    let mut file = fs::File::open(path).ok()?;
+    file.seek(SeekFrom::Start(HEADER)).ok()?;
+    let mut magic = [0; 12];
+    file.read_exact(&mut magic).ok()?;
+    let Ok(fmt @ (ImageFormat::Png | ImageFormat::WebP | ImageFormat::Jpeg)) =
+        image::guess_format(&magic)
+    else {
+        return Some(stamp);
+    };
+    file.seek(SeekFrom::Start(HEADER)).ok()?;
+    let (w, h) = ImageReader::with_format(BufReader::new(&mut file), fmt)
+        .into_dimensions()
+        .ok()?;
+    stamp.width = w;
+    stamp.height = h;
+    if w > 420
+        && h > 236
+        && w <= MAX_SIDE
+        && h <= MAX_SIDE
+        && (w * 236).abs_diff(h * 420) <= w.max(h) * 2
+    {
+        file.seek(SeekFrom::Start(HEADER)).ok()?;
+        let mut bytes = Vec::new();
+        file.take(MAX_FILE).read_to_end(&mut bytes).ok()?;
+        if let Ok(img) = image::load_from_memory_with_format(&bytes, fmt) {
+            stamp.preview = Some(STANDARD.encode(sample(&img, 32)));
+        }
+    }
+    Some(stamp)
+}
+
+fn bucket(dir: &Path, index: &Path, n: usize) -> Vec<(PathBuf, Stamp)> {
+    let prefix = format!("{n:02x}");
+    let Ok(files) = fs::read_dir(dir.join(&prefix)) else {
+        return Vec::new();
+    };
+    let path = index.join(format!("{prefix}.json"));
+    let mut cache: HashMap<String, Stamp> = fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let mut next = HashMap::new();
+    let mut changed = false;
+    for file in files.flatten() {
+        let name = file.file_name();
+        let Some(key) = name.to_str() else { continue };
+        if key.len() != 32
+            || !key.starts_with(&prefix)
+            || !key.bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            continue;
+        }
+        let Ok(m) = file.metadata() else { continue };
+        if !m.is_file() || !(HEADER + 12..=MAX_FILE).contains(&m.len()) {
+            continue;
+        }
+        let Ok(modified) = m.modified() else { continue };
+        let stamp = match cache.remove(key) {
+            Some(s) if s.len == m.len() && s.modified == modified => s,
+            _ => {
+                changed = true;
+                let Some(s) = inspect(&file.path(), m.len(), modified) else {
+                    continue;
+                };
+                s
+            }
+        };
+        next.insert(key.to_owned(), stamp);
+    }
+    if (changed || !cache.is_empty())
+        && let Ok(json) = serde_json::to_vec(&next)
+    {
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+        if fs::write(&tmp, json).is_ok() {
+            let _ = fs::rename(tmp, path);
+        }
+    }
+    next.into_iter()
+        .filter(|(_, s)| s.width > 0)
+        .map(|(key, s)| (dir.join(&prefix).join(key), s))
+        .collect()
+}
+
+fn candidates(dir: &Path, index: &Path, reference: Option<(&DynamicImage, &[u8])>) -> Vec<PathBuf> {
+    let _guard = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = fs::create_dir_all(index);
+    let mut result = Vec::new();
+    std::thread::scope(|scope| {
+        let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 6));
+        let mut handles = Vec::new();
+        for start in 0..workers {
+            handles.push(scope.spawn(move || {
+                let mut paths = Vec::new();
+                for n in (start..256).step_by(workers) {
+                    for (path, s) in bucket(dir, index, n) {
+                        let Some((img, small)) = reference else {
+                            continue;
+                        };
+                        let (w, h) = (s.width, s.height);
+                        if w <= img.width()
+                            || h <= img.height()
+                            || w > MAX_SIDE
+                            || h > MAX_SIDE
+                            || (w * img.height()).abs_diff(h * img.width()) > w.max(h) * 2
+                        {
+                            continue;
+                        }
+                        if let Some(preview) = s.preview
+                            && let Ok(bytes) = STANDARD.decode(preview)
+                            && bytes.len() == small.len()
+                            && !similar(small, &bytes, 2)
+                        {
+                            continue;
+                        }
+                        paths.push(path);
+                    }
+                }
+                paths
+            }));
+        }
+        for h in handles {
+            result.extend(h.join().unwrap());
+        }
+    });
+    result.sort();
+    result
+}
+
+pub fn warm_up() {
+    if let (Some(dir), Some(index)) = (root(), INDEX.get())
+        && dir.is_dir()
+    {
+        std::thread::spawn(move || {
+            candidates(&dir, index, None);
+        });
+    }
+}
+
 use image::{DynamicImage, ImageFormat, ImageReader, imageops::FilterType};
 use std::{
     fs,
@@ -116,7 +284,7 @@ fn candidate(
     Some(img)
 }
 
-fn search(dir: &Path, reference: &DynamicImage) -> Option<Vec<u8>> {
+fn search(dir: &Path, index: &Path, reference: &DynamicImage) -> Option<Vec<u8>> {
     let small = sample(reference, 32);
     let fine = sample(reference, 128);
     // Flat placeholder images cannot identify an asset reliably.
@@ -129,40 +297,22 @@ fn search(dir: &Path, reference: &DynamicImage) -> Option<Vec<u8>> {
         return None;
     }
     let mut best: Option<DynamicImage> = None;
-    for bucket in 0..256 {
-        let prefix = format!("{bucket:02x}");
-        let Ok(entries) = fs::read_dir(dir.join(&prefix)) else {
+    for path in candidates(dir, index, Some((reference, &small))) {
+        let Some(img) = candidate(&path, reference, &small, &fine) else {
             continue;
         };
-        for e in entries.flatten() {
-            let name = e.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if name.len() != 32
-                || !name.starts_with(&prefix)
-                || !name.bytes().all(|c| c.is_ascii_hexdigit())
-            {
-                continue;
-            }
-            let Ok(m) = e.metadata() else { continue };
-            if !m.is_file() || !(HEADER + 12..=MAX_FILE).contains(&m.len()) {
-                continue;
-            }
-            let Some(img) = candidate(&e.path(), reference, &small, &fine) else {
-                continue;
-            };
-            if let Some(old) = &best {
-                if old.width() == img.width() && old.height() == img.height() {
-                    if old.to_rgba8() != img.to_rgba8() {
-                        return None;
-                    }
-                    continue;
+        if let Some(old) = &best {
+            if old.width() == img.width() && old.height() == img.height() {
+                if old.to_rgba8() != img.to_rgba8() {
+                    return None;
                 }
-                if old.width() >= img.width() {
-                    continue;
-                }
+                continue;
             }
-            best = Some(img);
+            if old.width() >= img.width() {
+                continue;
+            }
         }
+        best = Some(img);
     }
     png(&best?)
 }
@@ -184,7 +334,7 @@ pub fn upgrade(id: u64, bytes: &[u8]) -> Option<Vec<u8>> {
         }
         *last = Some((id, Instant::now()));
     }
-    search(&dir, &reference)
+    search(&dir, INDEX.get()?, &reference)
 }
 
 #[cfg(test)]
@@ -206,23 +356,24 @@ mod tests {
             image::Rgb([(x / 4) as u8, (y / 2) as u8, 95])
         }));
         let reference = img.resize_exact(420, 236, FilterType::Triangle);
-        assert!(search(&dir, &reference).is_none());
+        assert!(search(&dir, &dir.join("index"), &reference).is_none());
         for fmt in [ImageFormat::WebP, ImageFormat::Png, ImageFormat::Jpeg] {
             let mut out = Cursor::new(Vec::new());
             img.write_to(&mut out, fmt).unwrap();
             let mut data = vec![0; HEADER as usize];
             data.extend(out.into_inner());
             fs::write(&path, data).unwrap();
-            let result = search(&dir, &reference).expect("cache match");
+            let result = search(&dir, &dir.join("index"), &reference).expect("cache match");
             let decoded = image::load_from_memory(&result).unwrap();
             assert_eq!((decoded.width(), decoded.height()), (768, 432));
             if fmt != ImageFormat::Jpeg {
                 assert_eq!(decoded.to_rgb8(), img.to_rgb8());
             }
-            assert!(search(&dir, &reference.fliph()).is_none());
+            assert!(search(&dir, &dir.join("index"), &reference.fliph()).is_none());
         }
         fs::remove_file(path).unwrap();
         fs::remove_dir(dir.join("aa")).unwrap();
+        fs::remove_dir_all(dir.join("index")).unwrap();
         fs::remove_dir(dir).unwrap();
     }
 }

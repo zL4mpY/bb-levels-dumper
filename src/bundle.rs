@@ -272,6 +272,22 @@ pub fn decode_bundle(data: &[u8]) -> Result<LevelBundle, String> {
 }
 
 /// Fast header-only read of a `.bblvl` file's metadata (without reading or decompressing level/song payloads).
+// Only cache the lookup key. Never reuse metadata or payloads for updates.
+type Fingerprints = std::collections::HashMap<std::path::PathBuf, (std::time::SystemTime,u64,String)>;
+static HASHES: std::sync::LazyLock<std::sync::Mutex<Fingerprints>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub fn indexed_hash(path:&Path)->Option<String> {
+    let file=path.metadata().ok()?;
+    let modified=file.modified().ok()?;
+    if let Ok(cache)=HASHES.lock()
+        && let Some((stamp,len,sha))=cache.get(path)
+        && *stamp == modified && *len == file.len() {
+        return Some(sha.clone());
+    }
+    read_bundle_meta(path).ok().map(|m|m.sha256)
+}
+
 pub fn read_bundle_meta(path: &Path) -> Result<LevelMeta, String> {
     let mut file =
         std::fs::File::open(path).map_err(|e| format!("open bundle {}: {e}", path.display()))?;
@@ -286,6 +302,10 @@ pub fn read_bundle_meta(path: &Path) -> Result<LevelMeta, String> {
         serde_json::from_slice(&meta_buf).map_err(|e| format!("parse bundle meta: {e}"))?;
     meta.has_song = (hdr.flags & FLAG_HAS_SONG) != 0;
     meta.sync_badges();
+    if let Ok(info)=file.metadata() && let Ok(modified)=info.modified() && let Ok(mut cache)=HASHES.lock() {
+        if cache.len()>=16384 {cache.clear();}
+        cache.insert(path.to_owned(),(modified,info.len(),meta.sha256.clone()));
+    }
     Ok(meta)
 }
 

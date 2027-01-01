@@ -2,10 +2,15 @@
 
 #[macro_use]
 mod language;
+mod desktop;
+mod library;
 mod bundle;
+mod export_v11;
+mod block_import;
 mod level_format;
 mod level_card;
 mod storage_cover;
+mod cover_job;
 mod rbx_storage;
 mod song_fetch;
 mod win32_mem;
@@ -13,15 +18,11 @@ mod win32_mem;
 use bundle::{decode_bundle, encode_bundle};
 use egui::{Color32, RichText, vec2};
 use level_format::{
-    LevelMeta, decode_b64_any, encode_b64_zstd, load_known_hashes, load_local_index,
+    LevelMeta, decode_b64_any, encode_b64_zstd,
     make_file_stem,
 };
 use std::path::{Path, PathBuf};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-    mpsc,
-};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use win32_mem::{
     CapturedMusic, MemoryBaseline, OutputFormat, find_roblox_pids, load_known_music_hashes,
@@ -172,12 +173,16 @@ fn pack_legacy_stem_to_bundle(
 }
 
 fn run_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    if args.first().is_some_and(|s| s == "--import-blocks") {
+        return block_import::run(&args[1..]);
+    }
     if let Some(path) = parse_cli_path_arg(args, "--upgrade-cover") {
         let out = parse_cli_path_arg(args, "--out").ok_or("Specify --out <directory>")?;
+        storage_cover::configure(&out);
         let mut bundle = decode_bundle(&std::fs::read(&path)?)?;
         let id = bundle.meta.thumbnail_id.filter(|id| *id != 0).ok_or("Missing thumbnail_id")?;
         let mut notices = Vec::new();
-        let changed = level_card::enrich(&mut bundle.meta, Some(id), None, None, &mut notices);
+        let changed = level_card::enrich(&mut bundle.meta, Some(id), None, None, false, &mut notices);
         for note in notices { println!("{note}"); }
         if !changed { return Err("No higher resolution cover found, input unchanged".into()); }
         let song = bundle.song.as_ref().map(|s| (s.ext.as_str(), s.bytes.as_slice()));
@@ -201,6 +206,16 @@ fn run_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
     let dump_dir = parse_cli_path_arg(args, "--out").unwrap_or_else(default_dump_dir);
     let music_dir = parse_cli_path_arg(args, "--music-dir").unwrap_or_else(|| dump_dir.clone());
+
+    if args.iter().any(|a| a == "--export-v11") {
+        let input = parse_cli_path_arg(args, "--export-v11").ok_or("Expected a .bblvl file")?;
+        let mut dest = input.with_extension("v11.bin");
+        if let Some(dir) = parse_cli_path_arg(args, "--out") {
+            dest = dir.join(dest.file_name().ok_or("Invalid input path")?);
+        }
+        export_v11::export(&input, &dest)?;
+        return Ok(());
+    }
 
     if let Some(inspect_path) = parse_cli_path_arg(args, "--inspect") {
         let raw = std::fs::read(&inspect_path)?;
@@ -249,13 +264,19 @@ fn run_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    storage_cover::configure(&dump_dir);
     let include_official = args.iter().any(|a| a == "--include-official");
     let include_thumbnails = !args.iter().any(|a| a == "--no-thumbnails");
     let no_music = args.iter().any(|a| a == "--no-music");
     let mut baseline = MemoryBaseline {
+        progress:Default::default(), defer_covers:false, cover_jobs:Vec::new(),
+        private_dir: dump_dir.join("private"),
+        nickname: String::new(),
+        title_failures: Default::default(),
         download_failures: Default::default(),
         notices: Vec::new(),
-        level_hashes: load_known_hashes(&dump_dir, include_official),
+        already_saved: None,
+        level_hashes: Default::default(),
         excluded: win32_mem::excluded_hashes(include_official),
         music_hashes: load_known_music_hashes(&music_dir),
     };
@@ -331,14 +352,17 @@ fn run_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 enum BgEvent {
+    Cover(Result<Option<cover_job::Update>,String>),
+    Folder(bool,Result<Option<PathBuf>,String>),
     SongFinished(String),
-    Log(String),
     Captured(Vec<LevelMeta>, Vec<CapturedMusic>, MemoryBaseline),
-    BaselineUpdated(MemoryBaseline, usize, usize),
+    Notices(Vec<String>, bool),
+    AlreadySaved(String),
     ScanFinished,
 }
 
 struct EditModal {
+    dir: PathBuf,
     old_stem: String,
     id: String,
     name: String,
@@ -462,19 +486,29 @@ impl GpuState {
 }
 
 struct App {
+    desktop: desktop::Desktop,
+    home: PathBuf,
+    settings: library::Settings,
+    draft: Option<library::Settings>,
+    settings_error: String,
+    choosing: bool,
+    query: String,
+    info: Option<PathBuf>,
+    deleting: Option<PathBuf>,
+    cover_tx: mpsc::Sender<cover_job::Request>,
+    pending_covers: usize,
+    ready_covers: Vec<cover_job::Update>,
+    last_scan: Instant,
+    last_notices: Vec<String>,
     dump_dir: PathBuf,
     gpu: Option<GpuState>,
-    levels: Vec<LevelMeta>,
-    selected_stem: Option<String>,
+    levels: Vec<library::Saved>,
+    selected: Option<PathBuf>,
     baseline: MemoryBaseline,
-    dump_music: bool,
-    include_thumbnails: bool,
     roblox_pids: Vec<u32>,
     last_pid_check: Instant,
     fmt: OutputFormat,
     scanning: bool,
-    watching: bool,
-    watch_stop: Option<Arc<AtomicBool>>,
     edit_modal: Option<EditModal>,
     logs: Vec<String>,
     tx: mpsc::Sender<BgEvent>,
@@ -482,33 +516,49 @@ struct App {
 }
 
 impl App {
-    fn new(dump_dir: PathBuf) -> Self {
-        language::load(&dump_dir);
+    fn new(home: PathBuf) -> Self {
+        let settings = library::Settings::load(&home);
+        storage_cover::configure(&home);
+        if settings.thumbnails { storage_cover::warm_up(); }
+        let dump_dir = settings.root(&home);
         let _ = std::fs::create_dir_all(&dump_dir);
         let baseline = MemoryBaseline {
+            progress:Default::default(), defer_covers:true, cover_jobs:Vec::new(),
+            private_dir: settings.private(&home),
+            nickname: settings.nickname.clone(),
+            title_failures: Default::default(),
             download_failures: Default::default(),
             notices: Vec::new(),
-            level_hashes: load_known_hashes(&dump_dir, false),
+            already_saved: None,
+            level_hashes: Default::default(),
             excluded: win32_mem::excluded_hashes(false),
             music_hashes: load_known_music_hashes(&dump_dir),
         };
-        let levels = load_local_index(&dump_dir);
+        let levels = library::index(&dump_dir, &settings.private(&home), &settings.nickname);
         let (tx, rx) = mpsc::channel();
         let roblox_pids = find_roblox_pids();
+        let (cover_tx, jobs) = mpsc::channel::<cover_job::Request>();
+        let updates = tx.clone();
+        std::thread::spawn(move || {
+            for job in jobs {
+                if updates.send(BgEvent::Cover(job.prepare())).is_err() { break; }
+            }
+        });
         Self {
+            cover_tx, pending_covers: 0, ready_covers: Vec::new(),
             dump_dir,
             gpu: None,
             levels,
-            selected_stem: None,
+            desktop: Default::default(),
+            choosing: false,
+            home, settings, draft: None, settings_error: String::new(),
+            query: String::new(), info: None, deleting: None,
+            last_scan: Instant::now(), last_notices: Vec::new(), selected: None,
             baseline,
-            dump_music: true,
-            include_thumbnails: true,
             roblox_pids,
             last_pid_check: Instant::now(),
             fmt: OutputFormat::Bundle,
             scanning: false,
-            watching: false,
-            watch_stop: None,
             edit_modal: None,
             logs: Vec::new(),
             tx,
@@ -524,145 +574,177 @@ impl App {
     }
 
     fn refresh_levels(&mut self) {
-        self.levels = load_local_index(&self.dump_dir);
+        self.levels = library::index(
+            &self.dump_dir,
+            &self.settings.private(&self.home),
+            &self.settings.nickname,
+        );
+        self.selected = self
+            .selected
+            .take()
+            .filter(|key| self.levels.iter().any(|m| m.key == *key));
     }
 
-    fn start_scan(&mut self, dry_run: bool) {
+    fn start_scan(&mut self, automatic: bool) {
         if self.scanning {
             return;
         }
         self.scanning = true;
         let tx = self.tx.clone();
         let dir = self.dump_dir.clone();
-        let include_thumbnails = self.include_thumbnails;
+        let settings = self.settings.clone();
         let mut baseline = self.baseline.clone();
-        let prev_l = baseline.level_hashes.len();
-        let prev_m = baseline.music_hashes.len();
-        let dump_music = self.dump_music;
+        baseline.private_dir = settings.private(&self.home);
+        baseline.nickname.clone_from(&settings.nickname);
         let fmt = self.fmt;
         std::thread::spawn(move || {
+            let started = Instant::now();
             let pids = find_roblox_pids();
+            let mut messages = Vec::new();
             if pids.is_empty() {
-                let _ = tx.send(BgEvent::Log(tr!("[!] RobloxPlayerBeta.exe not found.", "[!] RobloxPlayerBeta.exe не найден.").to_owned()));
-            } else {
-                let mut any = Vec::new();
-                let mut any_music = Vec::new();
-                for pid in pids {
-                    let m_opt = dump_music.then_some(dir.as_path());
-                    match scan_process_once(pid, &mut baseline, &dir, fmt, m_opt, include_thumbnails, dry_run) {
-                        Ok((mut items, mut music)) => {
-                            for note in &baseline.notices {
-                                let _ = tx.send(BgEvent::Log(format!("[*] {note}")));
+                messages.push(
+                    tr!(
+                        "RobloxPlayerBeta.exe not found.",
+                        "RobloxPlayerBeta.exe не найден."
+                    )
+                    .into(),
+                );
+            }
+            let mut any = Vec::new();
+            let mut audio = Vec::new();
+            for pid in pids {
+                let music = settings.music.then_some(dir.as_path());
+                match scan_process_once(
+                    pid,
+                    &mut baseline,
+                    &dir,
+                    fmt,
+                    music,
+                    settings.thumbnails,
+                    false,
+                ) {
+                    Ok((items, tracks)) => {
+                        if !automatic && items.is_empty() {
+                            if let Some(level) = baseline.already_saved.take() {
+                                let _ = tx.send(BgEvent::AlreadySaved(level));
                             }
-                            any.append(&mut items);
-                            any_music.append(&mut music);
                         }
-                        Err(e) => {
-                            let _ = tx.send(BgEvent::Log(tr_fmt!("[!] Error (PID {pid}): {e}", "[!] Ошибка (PID {pid}): {e}")));
-                        }
+                        messages.extend(baseline.notices.iter().cloned());
+                        any.extend(items);
+                        audio.extend(tracks);
                     }
-                }
-                if dry_run {
-                    let dl = baseline.level_hashes.len().saturating_sub(prev_l);
-                    let dm = baseline.music_hashes.len().saturating_sub(prev_m);
-                    let _ = tx.send(BgEvent::BaselineUpdated(baseline, dl, dm));
-                } else if any.is_empty() && any_music.is_empty() {
-                    let _ = tx.send(BgEvent::Log(
-                        tr!("[*] No new levels or songs found. Open a level in the game.", "[*] Новых уровней и музыки в памяти не найдено. Открой уровень в игре.")
-                            .to_owned(),
-                    ));
-                } else {
-                    let _ = tx.send(BgEvent::Captured(any, any_music, baseline));
+                    Err(e) => messages.push(format!("PID {pid}: {e}")),
                 }
             }
+            if !automatic && any.is_empty() && audio.is_empty() && messages.is_empty() {
+                messages.push(
+                    tr!(
+                        "No active level to save.",
+                        "Нет активного уровня для сохранения."
+                    )
+                    .into(),
+                );
+            }
+            if !any.is_empty() {
+                messages.push(tr_fmt!("Saved in {:.2} s", "Сохранено за {:.2} с", started.elapsed().as_secs_f64()));
+            }
+            let _ = tx.send(BgEvent::Notices(messages, automatic));
+            let _ = tx.send(BgEvent::Captured(any, audio, baseline));
             let _ = tx.send(BgEvent::ScanFinished);
         });
     }
 
-    fn toggle_watch(&mut self) {
-        if self.watching {
-            if let Some(stop) = self.watch_stop.take() {
-                stop.store(true, Ordering::Relaxed);
-            }
-            self.watching = false;
-            self.push_log(tr!("[*] Auto capture stopped.", "[*] Авто-отлов остановлен."));
-        } else {
-            let stop = Arc::new(AtomicBool::new(false));
-            let stop_flag = Arc::clone(&stop);
-            self.watch_stop = Some(stop);
-            self.watching = true;
-            self.push_log(tr!("[*] Auto capture enabled. Open a level in Roblox.", "[*] Авто-отлов включён. Открывай уровни в Roblox!"));
-
-            let tx = self.tx.clone();
-            let dir = self.dump_dir.clone();
-            let include_thumbnails = self.include_thumbnails;
-            let mut baseline = self.baseline.clone();
-            let dump_music = self.dump_music;
-            let fmt = self.fmt;
-            std::thread::spawn(move || {
-                let mut last_notices = Vec::new();
-                while !stop_flag.load(Ordering::Relaxed) {
-                    for pid in find_roblox_pids() {
-                        let m_opt = dump_music.then_some(dir.as_path());
-                        match scan_process_once(pid, &mut baseline, &dir, fmt, m_opt, include_thumbnails, false) {
-                            Ok((items, music)) => {
-                                if last_notices != baseline.notices {
-                                    for note in &baseline.notices {
-                                        let _ = tx.send(BgEvent::Log(format!("[*] {note}")));
-                                    }
-                                    last_notices.clone_from(&baseline.notices);
-                                }
-                                if !items.is_empty() || !music.is_empty() {
-                                    let _ = tx.send(BgEvent::Captured(items, music, baseline.clone()));
-                                }
-                            }
-                            Err(e) => {
-                                let _ = tx.send(BgEvent::Log(format!("[!] Watch (PID {pid}): {e}")));
-                            }
-                        }
-                    }
-                    std::thread::sleep(Duration::from_millis(1500));
-                }
-            });
-        }
-    }
-
     fn poll_events(&mut self) {
+        if !self.scanning && self.edit_modal.is_none() && self.deleting.is_none()
+            && let Some(update) = self.ready_covers.pop() {
+            match update.commit() {
+                Ok(Some(note)) => { self.push_log(note); self.refresh_levels(); }
+                Ok(None) => {}
+                Err(e) => self.push_log(format!("[!] {e}")),
+            }
+        }
         if self.last_pid_check.elapsed() >= Duration::from_millis(1500) {
             self.roblox_pids = find_roblox_pids();
             self.last_pid_check = Instant::now();
         }
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
+                BgEvent::Folder(private, result) => {
+                    self.choosing = false;
+                    if let Some(draft) = &mut self.draft {
+                        match result {
+                            Ok(Some(p)) => {
+                                let field = if private {
+                                    &mut draft.private
+                                } else {
+                                    &mut draft.root
+                                };
+                                *field = p.display().to_string();
+                            }
+                            Ok(None) => {}
+                            Err(e) => self.settings_error = e,
+                        }
+                    }
+                }
                 BgEvent::SongFinished(message) => {
                     self.scanning = false;
                     self.refresh_levels();
                     self.push_log(message);
                 }
-                BgEvent::Log(m) => self.push_log(m),
-                BgEvent::ScanFinished => self.scanning = false,
-                BgEvent::BaselineUpdated(b, lc, mc) => {
-                    self.baseline = b;
-                    self.push_log(tr_fmt!(
-                        "[*] Skipped {lc} levels and {mc} songs. Open another level in Roblox.", "[*] Пропущено в памяти: уровней {lc}, треков {mc}. Теперь открой новый уровень в Roblox."
-                    ));
+                BgEvent::ScanFinished => {
+                    self.baseline.progress.store(0,std::sync::atomic::Ordering::Relaxed);
+                    self.scanning = false;
+                    self.last_scan = Instant::now();
                 }
-                BgEvent::Captured(items, music, b) => {
+                BgEvent::AlreadySaved(level) => {
+                    self.notify_level(tr!("Level already saved", "Уровень уже сохранён"), &level);
+                }
+                BgEvent::Notices(messages, automatic) => {
+                    if !automatic || messages != self.last_notices {
+                        for msg in &messages {
+                            self.push_log(format!("[*] {msg}"));
+                        }
+                        self.last_notices = messages;
+                    }
+                }
+                BgEvent::Cover(result) => {
+                    self.pending_covers = self.pending_covers.saturating_sub(1);
+                    match result {
+                        Ok(Some(update)) => self.ready_covers.push(update),
+                        Ok(None) => {}
+                        Err(e) => self.push_log(format!("[!] {e}")),
+                    }
+                }
+                BgEvent::Captured(items, music, mut b) => {
+                    for job in b.cover_jobs.drain(..) {
+                        if self.cover_tx.send(job).is_ok() { self.pending_covers += 1; }
+                    }
                     self.baseline = b;
                     for m in &items {
+                        self.notify_level(tr!("Level saved", "Уровень сохранён"), &format!("{} ({})", m.name, m.id));
                         let song_str = if m.song > 0 {
                             if m.has_song {
-                                tr_fmt!("song {} (embedded .{})", "song {} (в .bblvl .{})", m.song, m.song_ext)
+                                tr_fmt!(
+                                    "song {} (embedded .{})",
+                                    "song {} (в .bblvl .{})",
+                                    m.song,
+                                    m.song_ext
+                                )
                             } else if !m.song_file.is_empty() {
                                 format!("song {} ({})", m.song, m.song_file)
                             } else {
-                                tr_fmt!("song {} (audio not saved)", "song {} (аудио не сохранено)", m.song)
+                                tr_fmt!(
+                                    "song {} (audio not saved)",
+                                    "song {} (аудио не сохранено)",
+                                    m.song
+                                )
                             }
                         } else {
                             tr!("no song", "без трека").to_owned()
                         };
                         self.push_log(tr_fmt!(
-                            "[+] Level {} ({}, {}, [{}], {}): v{}, {} objects ({} B)", "[+] Уровень {} ({}, {}, [{}], {}): v{}, {} объектов ({} B)",
+                            "[+] Level {} ({}, {}, [{}], {}): v{}, {} objects ({} B)",
+                            "[+] Уровень {} ({}, {}, [{}], {}): v{}, {} объектов ({} B)",
                             m.id,
                             m.name,
                             m.creator,
@@ -675,8 +757,11 @@ impl App {
                     }
                     for tr in &music {
                         self.push_log(tr_fmt!(
-                            "[+] Music: {} (asset {}, {} B)", "[+] Музыка: {} (asset {}, {} B)",
-                            tr.file_name, tr.asset_id, tr.size_bytes
+                            "[+] Music: {} (asset {}, {} B)",
+                            "[+] Музыка: {} (asset {}, {} B)",
+                            tr.file_name,
+                            tr.asset_id,
+                            tr.size_bytes
                         ));
                     }
                     if !items.is_empty() {
@@ -687,26 +772,144 @@ impl App {
         }
     }
 
+    fn notify_level(&mut self, title: &str, level: &str) {
+        if !self.desktop.notify(title, level) {
+            self.push_log(tr!("Windows notification failed", "Не удалось показать уведомление Windows"));
+        }
+    }
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(mut draft) = self.draft.take() {
+            let mut open = true;
+            let mut done = false;
+            egui::Window::new(tr!("Settings", "Настройки"))
+                .id(egui::Id::new("settings"))
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    if let Some((private, initial)) = draft.draw(ui, &self.home) {
+                        self.choosing = true;
+                        self.settings_error.clear();
+                        let tx = self.tx.clone();
+                        // The shell picker runs its own STA message loop outside winit's redraw callback.
+                        std::thread::spawn(move || {
+                            let result =
+                                desktop::choose(&initial, private).map_err(|e| e.to_string());
+                            let _ = tx.send(BgEvent::Folder(private, result));
+                        });
+                    }
+                    if !self.settings_error.is_empty() {
+                        ui.colored_label(Color32::LIGHT_RED, &self.settings_error);
+                    }
+                    if self.scanning {
+                        ui.label(tr!(
+                            "Waiting for scan to finish…",
+                            "Ожидание завершения сканирования…"
+                        ));
+                    }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                !self.scanning,
+                                egui::Button::new(tr!("Apply", "Применить")),
+                            )
+                            .clicked()
+                        {
+                            match draft.save(&self.home) {
+                                Err(e) => self.settings_error = e.to_string(),
+                                Ok(()) => {
+                                    if draft.thumbnails && !self.settings.thumbnails { storage_cover::warm_up(); }
+                                    self.settings = draft.clone();
+                                    self.dump_dir = draft.root(&self.home);
+                                    self.baseline.music_hashes =
+                                        load_known_music_hashes(&self.dump_dir);
+                                    self.last_notices.clear();
+                                    self.info = None;
+                                    self.deleting = None;
+                                    self.edit_modal = None;
+                                    self.refresh_levels();
+                                    done = true;
+                                }
+                            }
+                        }
+                        if ui.button(tr!("Cancel", "Отмена")).clicked() {
+                            done = true;
+                        }
+                    });
+                });
+            if open && !done {
+                self.draft = Some(draft);
+            }
+        }
+        if self.choosing {
+            egui::Modal::new(egui::Id::new("folder_picker")).show(ctx, |ui| {
+                ui.label(tr!(
+                    "Choose a folder in the Windows dialog…",
+                    "Выберите папку в окне Windows…"
+                ));
+            });
+        }
+        if let Some(key) = self.info.take()
+            && let Some(m) = self.levels.iter().find(|m| m.key == key)
+        {
+            let mut open = true;
+            egui::Window::new(tr!("Level info", "Информация об уровне"))
+                .open(&mut open)
+                .default_width(540.)
+                .vscroll(true)
+                .max_height(ctx.screen_rect().height() * 0.76)
+                .show(ctx, |ui| m.info(ui));
+            if open {
+                self.info = Some(key);
+            }
+        }
+        if let Some(key) = self.deleting.take()
+            && let Some(m) = self.levels.iter().find(|m| m.key == key)
+        {
+            let files = m.files();
+            let mut delete = false;
+            let mut cancel = false;
+            egui::Modal::new(egui::Id::new("delete")).show(ctx, |ui| {
+                ui.set_max_width(490.);
+                ui.heading(tr!("Move to Recycle Bin?", "Переместить в корзину?"));
+                for file in &files {
+                    ui.label(file.display().to_string());
+                }
+                ui.horizontal(|ui| {
+                    cancel = ui.button(tr!("Cancel", "Отмена")).clicked();
+                    delete = ui
+                        .add_enabled(
+                            !self.scanning && !self.settings.auto && !files.is_empty(),
+                            egui::Button::new(tr!("Delete", "Удалить"))
+                                .fill(Color32::from_rgb(157, 40, 52)),
+                        )
+                        .clicked();
+                });
+            });
+            if delete {
+                match desktop::recycle(self.desktop.owner, &files) {
+                    Ok(()) => self.push_log(tr!("Level deleted.", "Уровень удалён.")),
+                    Err(e) => self.push_log(e),
+                }
+                self.refresh_levels();
+            } else if !cancel && !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.deleting = Some(key);
+            }
+        }
+    }
+
     fn ui(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Beat Bounce Level Dumper").size(19.0).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let mut ru = language::russian();
-                    egui::ComboBox::from_id_salt("language")
-                        .selected_text(if ru { "Русский" } else { "English" })
-                        .width(92.0)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut ru, false, "English");
-                            ui.selectable_value(&mut ru, true, "Русский");
-                        });
-                    if ru != language::russian() {
-                        if let Err(e) = language::select(&self.dump_dir, ru) {
-                            self.push_log(tr_fmt!("Could not save language: {e}", "Не удалось сохранить язык: {e}"));
-                        }
-                        ctx.request_repaint();
+                    if ui.button(tr!("Settings", "Настройки")).clicked() {
+                        self.settings_error.clear();
+                        self.draft = Some(self.settings.clone());
                     }
+                    if self.settings.auto { ui.label(tr!("Auto capture on", "Автосохранение вкл.")); }
                     if let Some(&pid) = self.roblox_pids.first() {
                         ui.colored_label(
                             Color32::from_rgb(80, 220, 120),
@@ -724,9 +927,14 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(
-                        !self.scanning && !self.watching,
+                        !self.scanning && !self.settings.auto,
                         egui::Button::new(if self.scanning {
-                            tr!("Scanning...", "Сканирование...")
+                            match self.baseline.progress.load(std::sync::atomic::Ordering::Relaxed) {
+                                2 => tr!("Level details…","Данные уровня…"),
+                                3 => tr!("Audio and cover…","Музыка и обложка…"),
+                                4 => tr!("Writing…","Запись…"),
+                                _ => tr!("Scanning…","Сканирование…"),
+                            }
                         } else {
                             tr!("Save active level", "Сохранить активный уровень")
                         })
@@ -737,30 +945,12 @@ impl App {
                 {
                     self.start_scan(false);
                 }
-                if ui
-                    .add_enabled(!self.scanning && !self.watching, egui::Button::new(tr!("Skip current level", "Пропустить старые")))
-                    .on_hover_text(tr!("Skip the active level without downloading its music", "Пропустить текущий активный уровень без загрузки музыки"))
-                    .clicked()
-                {
-                    self.start_scan(true);
-                }
-                let watch_label = if self.watching {
-                    tr!("Auto capture: ON", "Авто-отлов: ВКЛ")
-                } else {
-                    tr!("Auto capture: OFF", "Авто-отлов: ВЫКЛ")
-                };
-                if ui.add_enabled(!self.scanning, egui::Button::new(watch_label)).clicked() {
-                    self.toggle_watch();
-                }
                 if ui.button(tr!("Open saves folder", "Открыть папку сохранений")).clicked() {
                     let _ = std::fs::create_dir_all(&self.dump_dir);
                     let _ = std::process::Command::new("explorer")
                         .arg(&self.dump_dir)
                         .spawn();
                 }
-                ui.checkbox(&mut self.include_thumbnails, tr!("Include thumbnails", "Сохранять обложки"));
-                ui.checkbox(&mut self.dump_music, tr!("Include music", "Музыка уровня"))
-                    .on_hover_text(tr!("Check local files first, then request the song by ID from Roblox Asset Delivery", "Искать локально, затем запросить трек по Song ID через Roblox Asset Delivery"));
                 ui.separator();
                 ui.label(tr!("Format:", "Формат:"));
                 egui::ComboBox::from_id_salt("fmt_combo")
@@ -787,7 +977,13 @@ impl App {
             .min_height(110.0)
             .show(ctx, |ui| {
                 ui.add_space(4.0);
-                ui.label(RichText::new(tr!("Log", "Лог")).strong());
+                ui.horizontal(|ui|{
+                    ui.strong(tr!("Log", "Лог"));
+                    if self.pending_covers > 0 {
+                        ui.spinner();
+                        ui.label(tr!("Looking for original covers in the background…", "Поиск оригинальных обложек в фоне…"));
+                    }
+                });
                 egui::ScrollArea::vertical()
                     .stick_to_bottom(true)
                     .max_height(95.0)
@@ -808,18 +1004,31 @@ impl App {
             });
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(tr_fmt!("Saved levels ({})", "Сдампленные уровни ({})", self.levels.len())).strong(),
-                );
-                if ui.button(tr!("Refresh", "Обновить")).clicked() {
-                    self.refresh_levels();
-                }
-                if let Some(stem) = self.selected_stem.clone()
-                    && let Some(meta) = self.levels.iter().find(|m| m.file_stem == stem).cloned()
+            ui.horizontal(|ui|{
+                ui.add(egui::TextEdit::singleline(&mut self.query)
+                    .hint_text(tr!("Search by level, ID, creator or track", "Поиск по уровню, ID, автору или треку"))
+                    .desired_width(340.));
+                if !self.query.is_empty() && ui.button(tr!("Clear","Очистить")).clicked(){self.query.clear();}
+                if ui.button(tr!("Refresh", "Обновить")).clicked() { self.refresh_levels(); }
+            });
+            let query = self.query.to_lowercase();
+            let count = self.levels.iter().filter(|m|m.matches(&query)).count();
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(tr_fmt!("Saved levels ({count}/{})", "Сохранённые уровни ({count}/{})", self.levels.len()));
+                if let Some(key) = self.selected.clone()
+                    && let Some(entry) = self.levels.iter().find(|m| m.key == key && m.matches(&query))
                 {
-                    if ui.button(tr!("Edit level", "Задать ID / Название")).clicked() {
+                    let dir = entry.dir.clone();
+                    let meta = &entry.meta;
+                    let stem = meta.file_stem.clone();
+                    if ui.button(tr!("Info", "Информация")).clicked() { self.info = Some(key.clone()); }
+                    if ui.add_enabled(!self.scanning && !self.settings.auto, egui::Button::new(tr!("Delete","Удалить")))
+                        .on_disabled_hover_text(tr!("Stop auto capture and wait for saving to finish.", "Отключите автосохранение и дождитесь завершения записи.")).clicked() {
+                        self.deleting = Some(key);
+                    }
+                    if ui.add_enabled(!self.scanning, egui::Button::new(tr!("Edit level", "Изменить"))).clicked() {
                         self.edit_modal = Some(EditModal {
+                            dir: dir.clone(),
                             old_stem: meta.file_stem.clone(),
                             id: meta.id.clone(),
                             name: meta.name.clone(),
@@ -828,10 +1037,10 @@ impl App {
                             song: meta.song.to_string(),
                         });
                     }
-                    let bundle_path = self.dump_dir.join(format!("{stem}.bblvl"));
+                    let bundle_path = dir.join(format!("{stem}.bblvl"));
                     if bundle_path.is_file() {
                         if !meta.has_song && meta.song > 0 && ui
-                            .add_enabled(!self.scanning && !self.watching, egui::Button::new(tr!("Download song", "Скачать трек")))
+                            .add_enabled(!self.scanning && !self.settings.auto, egui::Button::new(tr!("Download song", "Скачать трек")))
                             .on_hover_text(tr!("Find the song by ID and embed it in the .bblvl file. Stop auto capture first.", "Запросить трек по Song ID у Roblox и встроить в .bblvl. Остановите авто-отлов перед загрузкой."))
                             .clicked()
                         {
@@ -846,7 +1055,7 @@ impl App {
                             });
                         }
                         if ui.button(tr!("Unpack level", "Распаковать уровень")).clicked() {
-                            match unpack_bundle_to_dirs(&bundle_path, &self.dump_dir) {
+                            match unpack_bundle_to_dirs(&bundle_path, &dir) {
                                 Ok(folder) => {
                                     self.push_log(tr_fmt!("[+] Unpacked into {}", "[+] Распаковано в {}", folder.display()));
                                     if let Err(e) = std::process::Command::new("explorer.exe").arg(folder).spawn() {
@@ -857,7 +1066,7 @@ impl App {
                             }
                         }
                     } else if ui.button(tr!("Pack .bblvl", "Собрать .bblvl")).clicked() {
-                        match pack_legacy_stem_to_bundle(&self.dump_dir, &stem, &self.dump_dir) {
+                        match pack_legacy_stem_to_bundle(&dir, &stem, &dir) {
                             Ok((out_path, has_song)) => {
                                 self.push_log(tr_fmt!(
                                     "[+] Packed {} (music: {})", "[+] Собран {} (музыка: {})",
@@ -900,13 +1109,13 @@ impl App {
                 row(["Level ID", tr!("Name","Название"), tr!("Creator","Автор"), tr!("Difficulty","Сложность"),
                     tr!("Rating","Рейтинг"), tr!("Verified","Проверен"), "Song ID", tr!("Objects","Объекты"),
                     tr!("Version","Версия"), tr!("Size","Размер")], false, true);
-                for meta in &self.levels {
-                    let selected = self.selected_stem.as_deref() == Some(&meta.file_stem);
+                for meta in self.levels.iter().filter(|m|m.matches(&query)) {
+                    let selected = self.selected.as_ref() == Some(&meta.key);
                     let song_label = if meta.song > 0 {
                         if meta.has_song {
                             format!("{} [+]", meta.song)
                         } else if !meta.song_file.is_empty()
-                            && self.dump_dir.join(&meta.song_file).is_file()
+                            && meta.dir.join(&meta.song_file).is_file()
                         {
                             format!("{} [file]", meta.song)
                         } else {
@@ -931,12 +1140,13 @@ impl App {
                         if meta.verified { tr!("Yes","Да") } else { "-" }, &song_label,
                         &meta.objects.to_string(), &format!("v{}", meta.data_version),
                         &format!("{:.3} MB", meta.size_bytes as f64 / 1_000_000.)], selected, false) {
-                        self.selected_stem = Some(meta.file_stem.clone());
+                        self.selected = Some(meta.key.clone());
                     }
                 }
             });
         });
 
+        self.dialogs(ctx);
         let mut close_modal = false;
         let mut save_modal: Option<(String, String, String, String, String, u64)> = None;
         if let Some(modal) = &mut self.edit_modal {
@@ -985,9 +1195,15 @@ impl App {
                 });
         }
         if let Some((old_stem, id, name, creator, difficulty, song)) = save_modal {
+            let dir = self.edit_modal.as_ref().unwrap().dir.clone();
             let new_stem = make_file_stem(&id, &name);
-            let old_bundle = self.dump_dir.join(format!("{old_stem}.bblvl"));
-            let old_meta = self.dump_dir.join(format!("{old_stem}.meta.json"));
+            if new_stem != old_stem && ["bblvl","bin","b64","meta.json"].iter().any(|ext|
+                dir.join(format!("{new_stem}.{ext}")).exists()) {
+                self.push_log(tr!("That file name already exists.", "Файл с таким именем уже существует."));
+                return;
+            }
+            let old_bundle = dir.join(format!("{old_stem}.bblvl"));
+            let old_meta = dir.join(format!("{old_stem}.meta.json"));
             let mut updated_any = false;
 
             if old_bundle.is_file()
@@ -998,6 +1214,7 @@ impl App {
                 b.meta.name = name.clone();
                 b.meta.creator = creator.clone();
                 b.meta.difficulty = difficulty.clone();
+                if b.meta.song != song { b.meta.song_name.clear(); }
                 b.meta.song = song;
                 b.meta.file_stem = new_stem.clone();
                 let song_ref = b
@@ -1005,7 +1222,7 @@ impl App {
                     .as_ref()
                     .map(|s| (s.ext.as_str(), s.bytes.as_slice()));
                 if let Ok(encoded) = encode_bundle(&b.meta, &b.level_raw, song_ref) {
-                    let new_bundle = self.dump_dir.join(format!("{new_stem}.bblvl"));
+                    let new_bundle = dir.join(format!("{new_stem}.bblvl"));
                     if std::fs::write(&new_bundle, encoded).is_ok() {
                         if old_bundle != new_bundle && old_bundle.is_file() {
                             let _ = std::fs::remove_file(&old_bundle);
@@ -1024,12 +1241,13 @@ impl App {
                 meta.creator = creator;
                 meta.difficulty = difficulty;
                 meta.sync_badges();
+                if meta.song != song { meta.song_name.clear(); }
                 meta.song = song;
                 meta.file_stem = new_stem.clone();
                 if new_stem != old_stem {
                     for ext in ["b64", "bin", "meta.json"] {
-                        let from = self.dump_dir.join(format!("{old_stem}.{ext}"));
-                        let to = self.dump_dir.join(format!("{new_stem}.{ext}"));
+                        let from = dir.join(format!("{old_stem}.{ext}"));
+                        let to = dir.join(format!("{new_stem}.{ext}"));
                         if from.is_file() {
                             let _ = std::fs::rename(from, to);
                         }
@@ -1037,7 +1255,7 @@ impl App {
                 }
                 if let Ok(out) = serde_json::to_vec_pretty(&meta) {
                     let _ = std::fs::write(
-                        self.dump_dir.join(format!("{new_stem}.meta.json")),
+                        dir.join(format!("{new_stem}.meta.json")),
                         out,
                     );
                     updated_any = true;
@@ -1046,7 +1264,7 @@ impl App {
 
             if updated_any {
                 if new_stem != old_stem {
-                    self.selected_stem = Some(new_stem);
+                    self.selected = Some(dir.join(new_stem));
                 }
                 self.refresh_levels();
             }
@@ -1064,8 +1282,11 @@ impl ApplicationHandler for App {
                 .with_title("Beat Bounce Level Dumper")
                 .with_inner_size(LogicalSize::new(1040.0, 600.0));
             match event_loop.create_window(attrs) {
-                Ok(win) => match GpuState::new(win, &self.dump_dir) {
-                    Ok(gpu) => self.gpu = Some(gpu),
+                Ok(win) => match GpuState::new(win, &self.home) {
+                    Ok(gpu) => {
+                        self.desktop.owner = desktop::handle(&gpu.window);
+                        self.gpu = Some(gpu);
+                    }
                     Err(e) => {
                         eprintln!("GPU init failed: {e}");
                         event_loop.exit();
@@ -1159,6 +1380,11 @@ impl ApplicationHandler for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.poll_events();
+        if self.settings.auto && !self.scanning && !self.roblox_pids.is_empty()
+            && self.last_scan.elapsed() >= Duration::from_millis(1500)
+            && self.draft.is_none() && self.deleting.is_none() && self.edit_modal.is_none() {
+            self.start_scan(true);
+        }
         if let Some(gpu) = &self.gpu {
             gpu.window.request_redraw();
         }
